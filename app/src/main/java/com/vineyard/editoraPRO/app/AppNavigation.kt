@@ -75,7 +75,9 @@ fun AppNavigation(
         state.isQrGalleryOpen ||
         state.selectedQrEntry != null ||
         state.isQrScannerOpen ||
-        state.pendingQrInstruction != null
+        state.pendingQrInstruction != null ||
+        state.clipTrimmer.isOpen ||
+        state.clipTrimmer.isExportSheetOpen
 
     BackHandler(enabled = isBackInterceptorEnabled) {
         viewModel.handleBackPress()
@@ -237,13 +239,28 @@ fun AppNavigation(
                                 onCloseQrGallery = { viewModel.setQrGalleryOpen(false) },
                                 onSelectQrEntry = viewModel::selectQrEntry,
                                 onDeleteQrEntry = viewModel::deleteQrEntry,
-                                onDownloadQrToGallery = viewModel::downloadQrEntryToGallery,
-                                onGetQrShareUri = viewModel::writeQrShareFileAndGetUri,
+                                onDownloadQrToGallery = { viewModel.downloadQrEntryToGallery(it) },
+                                onGetQrShareUri = { viewModel.writeQrShareFileAndGetUri(it) },
+                                onGetQrShareUris = viewModel::writeQrShareFilesAndGetUris,
                                 onOpenQrScanner = { viewModel.setQrScannerOpen(true) },
                                 onCloseQrScanner = { viewModel.setQrScannerOpen(false) },
                                 onQrScanned = viewModel::onQrRawPayloadScanned,
+                                onResetQrPendingParts = viewModel::clearPendingQrScanParts,
                                 onImportQrFromImage = viewModel::importQrCodeFromImage,
-                                onDismissQrInstruction = viewModel::dismissQrInstructionPopup
+                                onDismissQrInstruction = viewModel::dismissQrInstructionPopup,
+                                onOpenClipTrimmer = viewModel::openClipTrimmer,
+                                onCloseClipTrimmer = viewModel::closeClipTrimmer,
+                                onSelectTrimmerSegment = viewModel::selectTrimmerSegment,
+                                onSplitTrimmerAtTime = viewModel::splitTrimmerAtTime,
+                                onDeleteSelectedTrimmerSegment = viewModel::deleteSelectedTrimmerSegment,
+                                onToggleRemoveTrimmerSegment = viewModel::toggleRemoveTrimmerSegment,
+                                onUndoTrimmerAction = viewModel::undoTrimmerAction,
+                                onResetTrimmerSegments = viewModel::resetTrimmerSegments,
+                                onSetTrimmerExportSheetOpen = viewModel::setTrimmerExportSheetOpen,
+                                onUpdateTrimmerExportOptions = viewModel::updateTrimmerExportOptions,
+                                onStartStandaloneTrimExport = viewModel::startStandaloneTrimExport,
+                                onCancelStandaloneTrimExport = viewModel::cancelStandaloneTrimExport,
+                                onSaveTrimmedClipToGallery = viewModel::saveTrimmedClipToGallery
                             )
                             MainTab.AI_LOGIC -> AiLogicScreen(
                                 state = state,
