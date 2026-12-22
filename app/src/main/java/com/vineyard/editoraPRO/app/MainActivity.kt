@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.gms.ads.MobileAds
 import com.vineyard.editoraPRO.app.data.model.MainTab
+import com.vineyard.editoraPRO.app.domain.export.BackgroundTaskKind
 import com.vineyard.editoraPRO.app.ui.StudioViewModel
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTheme
 import kotlinx.coroutines.Dispatchers
@@ -99,12 +100,18 @@ class MainActivity : ComponentActivity() {
 
     private fun handleExportNotificationIntent(targetIntent: Intent?) {
         if (targetIntent?.getBooleanExtra(EXTRA_FROM_EXPORT_NOTIFICATION, false) == true) {
-            studioViewModel.setActiveTab(MainTab.STUDIO)
-            studioViewModel.setWizardStep(3)
+            val kindName = targetIntent.getStringExtra(EXTRA_EXPORT_TASK_KIND)
+            if (kindName == BackgroundTaskKind.CLIP_TRIM_EXPORT.name) {
+                studioViewModel.onNotificationReturnedForTrimExport()
+            } else {
+                studioViewModel.setActiveTab(MainTab.STUDIO)
+                studioViewModel.setWizardStep(3)
+            }
         }
     }
 
     companion object {
         const val EXTRA_FROM_EXPORT_NOTIFICATION = "extra_from_export_notification"
+        const val EXTRA_EXPORT_TASK_KIND = "extra_export_task_kind"
     }
 }
