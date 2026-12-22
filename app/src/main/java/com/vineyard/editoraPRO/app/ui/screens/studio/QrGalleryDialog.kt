@@ -41,9 +41,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,6 +63,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.vineyard.editoraPRO.app.data.model.SavedQrScriptEntry
 import com.vineyard.editoraPRO.app.domain.share.QrBitmapCodec
+import com.vineyard.editoraPRO.app.domain.share.QrScriptCodec
 import com.vineyard.editoraPRO.app.ui.components.PillTone
 import com.vineyard.editoraPRO.app.ui.components.StatusPill
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
@@ -69,6 +72,7 @@ import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface2
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
+import com.vineyard.editoraPRO.app.ui.theme.EditoraWarn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -78,8 +82,8 @@ import java.util.Locale
 
 /**
  * File-manager-style QR Gallery Grid & Full Detail Viewer opened from the middle QR icon
- * in the No-API Mode toolbar. Displays saved QR cards cleanly without raw script clutter,
- * and allows inspecting bundled instructions, downloading PNGs, sharing, or deleting.
+ * in the No-API Mode toolbar. Displays saved single and multi-part QR cards cleanly without
+ * raw script clutter, and allows inspecting bundled instructions, downloading PNGs, sharing, or deleting.
  */
 @Composable
 fun QrGalleryDialog(
@@ -90,6 +94,11 @@ fun QrGalleryDialog(
     onDelete: (String) -> Unit,
     onDownloadToGallery: (SavedQrScriptEntry) -> Unit,
     onGetShareUri: (SavedQrScriptEntry) -> Uri?,
+    lastQrStatusMessage: String? = null,
+    onGetShareUris: (SavedQrScriptEntry) -> ArrayList<Uri> = { entry ->
+        val u = onGetShareUri(entry)
+        if (u != null) arrayListOf(u) else arrayListOf()
+    },
     modifier: Modifier = Modifier
 ) {
     Dialog(
@@ -115,6 +124,7 @@ fun QrGalleryDialog(
             if (selectedEntry == null) {
                 QrGridContent(
                     entries = entries,
+                    lastQrStatusMessage = lastQrStatusMessage,
                     onSelectEntry = { onSelectEntry(it) },
                     onDismiss = onDismiss
                 )
@@ -124,7 +134,8 @@ fun QrGalleryDialog(
                     onBack = { onSelectEntry(null) },
                     onDelete = { onDelete(selectedEntry.id) },
                     onDownloadToGallery = { onDownloadToGallery(selectedEntry) },
-                    onGetShareUri = { onGetShareUri(selectedEntry) }
+                    onGetShareUri = { onGetShareUri(selectedEntry) },
+                    onGetShareUris = { onGetShareUris(selectedEntry) }
                 )
             }
         }
@@ -134,6 +145,7 @@ fun QrGalleryDialog(
 @Composable
 private fun QrGridContent(
     entries: List<SavedQrScriptEntry>,
+    lastQrStatusMessage: String?,
     onSelectEntry: (SavedQrScriptEntry) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -186,6 +198,25 @@ private fun QrGridContent(
         }
 
         HorizontalDivider(thickness = 1.dp, color = EditoraBorder)
+
+        if (!lastQrStatusMessage.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = EditoraWarn.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, EditoraWarn.copy(alpha = 0.45f))
+            ) {
+                Text(
+                    text = lastQrStatusMessage,
+                    color = EditoraWarn,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                )
+            }
+        }
 
         if (entries.isEmpty()) {
             Column(
@@ -241,11 +272,17 @@ private fun QrThumbnailTile(
     entry: SavedQrScriptEntry,
     onClick: () -> Unit
 ) {
-    val thumbBmp by produceState<Bitmap?>(initialValue = null, entry.id, entry.qrPayload) {
-        value = withContext(Dispatchers.Default) {
-            runCatching {
-                QrBitmapCodec.generateQrThumbnailBitmap(entry.qrPayload, sizePx = 360)
-            }.getOrNull()
+    val parts = remember(entry.qrPayload) { QrScriptCodec.splitStoredPayloads(entry.qrPayload) }
+    val firstPayload = parts.firstOrNull().orEmpty()
+    val thumbBmp by produceState<Bitmap?>(initialValue = null, entry.id, firstPayload) {
+        value = if (firstPayload.isBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    QrBitmapCodec.generateQrThumbnailBitmap(firstPayload, sizePx = 360)
+                }.getOrNull()
+            }
         }
     }
     val dateLabel = remember(entry.createdAtMs) {
@@ -293,6 +330,24 @@ private fun QrThumbnailTile(
                         modifier = Modifier.size(32.dp)
                     )
                 }
+
+                if (parts.size > 1) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(2.dp),
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFF0F172A)
+                    ) {
+                        Text(
+                            text = "${parts.size} parts",
+                            color = EditoraAccentCyan,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                }
             }
 
             Text(
@@ -334,20 +389,31 @@ private fun QrDetailContent(
     onBack: () -> Unit,
     onDelete: () -> Unit,
     onDownloadToGallery: () -> Unit,
-    onGetShareUri: () -> Uri?
+    onGetShareUri: () -> Uri?,
+    onGetShareUris: () -> ArrayList<Uri>
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val parts = remember(entry.qrPayload) { QrScriptCodec.splitStoredPayloads(entry.qrPayload) }
+    var activePartIndex by remember(entry.id, parts.size) { mutableIntStateOf(0) }
+    val safePartIdx = activePartIndex.coerceIn(0, (parts.size - 1).coerceAtLeast(0))
+    val activePayload = parts.getOrNull(safePartIdx).orEmpty()
+    val partBadge = if (parts.size > 1) "Part ${safePartIdx + 1} / ${parts.size}" else null
 
-    val cardBmp by produceState<Bitmap?>(initialValue = null, entry.id, entry.qrPayload) {
-        value = withContext(Dispatchers.Default) {
-            runCatching {
-                QrBitmapCodec.generateQrCardBitmap(
-                    payload = entry.qrPayload,
-                    title = entry.title,
-                    subtitle = entry.sourceLabel
-                )
-            }.getOrNull()
+    val cardBmp by produceState<Bitmap?>(initialValue = null, entry.id, activePayload, partBadge) {
+        value = if (activePayload.isBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    QrBitmapCodec.generateQrCardBitmap(
+                        payload = activePayload,
+                        title = entry.title,
+                        subtitle = entry.sourceLabel,
+                        partBadge = partBadge
+                    )
+                }.getOrNull()
+            }
         }
     }
 
@@ -382,7 +448,7 @@ private fun QrDetailContent(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = entry.sourceLabel,
+                    text = if (parts.size > 1) "${entry.sourceLabel} • ${parts.size}-part QR" else entry.sourceLabel,
                     color = EditoraAccentCyan,
                     fontSize = 11.sp
                 )
@@ -445,6 +511,59 @@ private fun QrDetailContent(
                 }
             }
 
+            if (parts.size > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = EditoraSurface2,
+                        border = BorderStroke(1.dp, EditoraBorder),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = safePartIdx > 0) {
+                                activePartIndex = (safePartIdx - 1).coerceAtLeast(0)
+                            }
+                    ) {
+                        Text(
+                            text = "← Prev",
+                            color = if (safePartIdx > 0) EditoraAccentCyan else EditoraTextMuted.copy(alpha = 0.4f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+
+                    Text(
+                        text = "Part ${safePartIdx + 1} / ${parts.size}",
+                        color = EditoraTextPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = EditoraSurface2,
+                        border = BorderStroke(1.dp, EditoraBorder),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = safePartIdx < parts.lastIndex) {
+                                activePartIndex = (safePartIdx + 1).coerceAtMost(parts.lastIndex)
+                            }
+                    ) {
+                        Text(
+                            text = "Next →",
+                            color = if (safePartIdx < parts.lastIndex) EditoraAccentCyan else EditoraTextMuted.copy(alpha = 0.4f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+
             // ---- Bundled User 2 Instructions Preview ----
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -502,7 +621,7 @@ private fun QrDetailContent(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Download",
+                            text = if (parts.size > 1) "Save All (${parts.size})" else "Download",
                             color = EditoraTextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
@@ -517,15 +636,36 @@ private fun QrDetailContent(
                         .clip(RoundedCornerShape(10.dp))
                         .clickable {
                             scope.launch {
-                                val uri = withContext(Dispatchers.IO) { onGetShareUri() }
-                                if (uri != null) {
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "image/png"
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        putExtra(Intent.EXTRA_SUBJECT, "editoraPRO QR Preset: ${entry.title}")
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                if (parts.size > 1) {
+                                    val uris = withContext(Dispatchers.IO) { onGetShareUris() }
+                                    if (uris.size > 1) {
+                                        val multiIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                                            type = "image/png"
+                                            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                                            putExtra(Intent.EXTRA_SUBJECT, "editoraPRO QR Preset (${uris.size} parts): ${entry.title}")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(multiIntent, "Share All QR Parts"))
+                                    } else if (uris.size == 1) {
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "image/png"
+                                            putExtra(Intent.EXTRA_STREAM, uris.first())
+                                            putExtra(Intent.EXTRA_SUBJECT, "editoraPRO QR Preset: ${entry.title}")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share QR Preset"))
                                     }
-                                    context.startActivity(Intent.createChooser(shareIntent, "Share QR Preset"))
+                                } else {
+                                    val uri = withContext(Dispatchers.IO) { onGetShareUri() }
+                                    if (uri != null) {
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "image/png"
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            putExtra(Intent.EXTRA_SUBJECT, "editoraPRO QR Preset: ${entry.title}")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share QR Preset"))
+                                    }
                                 }
                             }
                         }
@@ -547,7 +687,7 @@ private fun QrDetailContent(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Share QR",
+                            text = if (parts.size > 1) "Share All" else "Share QR",
                             color = EditoraTextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
