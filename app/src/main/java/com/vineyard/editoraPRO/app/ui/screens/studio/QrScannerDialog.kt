@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,6 +83,7 @@ import com.google.zxing.qrcode.QRCodeReader
 import com.vineyard.editoraPRO.app.domain.share.QrScriptCodec
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
+import com.vineyard.editoraPRO.app.ui.theme.EditoraSuccessGreen
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface2
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
@@ -91,13 +93,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Real-time CameraX QR Scanner overlay opened from the QR dropdown in ExternalScriptCard.
- * Safely wraps ML Kit initialization and falls back automatically to pure ZXing live YUV
- * decoding if ML Kit is unavailable on a device, eliminating startup NPE crashes.
+ * Supports both single-QR (EPQR1) and multi-part QR sequences (EPQR2), safely wrapping
+ * ML Kit initialization and falling back automatically to pure ZXing live YUV decoding.
  */
 @Composable
 fun QrScannerDialog(
     onQrScanned: (String) -> Unit,
     onDismiss: () -> Unit,
+    collectedPartIndices: Set<Int> = emptySet(),
+    expectedPartTotal: Int = 0,
+    onResetPendingParts: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -110,8 +115,16 @@ fun QrScannerDialog(
     var cameraError by remember { mutableStateOf<String?>(null) }
     var statusText by remember { mutableStateOf("Align the editoraPRO QR code inside the frame") }
     var lastWarnMs by remember { mutableLongStateOf(0L) }
+    var lastPartKey by remember { mutableStateOf("") }
+    var lastPartMs by remember { mutableLongStateOf(0L) }
     var torchEnabled by remember { mutableStateOf(false) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
+
+    LaunchedEffect(collectedPartIndices, expectedPartTotal) {
+        if (expectedPartTotal > 1) {
+            statusText = "Collected ${collectedPartIndices.size}/$expectedPartTotal parts — scan the next QR part"
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -155,7 +168,11 @@ fun QrScannerDialog(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Scan Preset QR Code",
+                        text = if (expectedPartTotal > 1) {
+                            "Scan QR Parts (${collectedPartIndices.size}/$expectedPartTotal)"
+                        } else {
+                            "Scan Preset QR Code"
+                        },
                         color = EditoraTextPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
@@ -265,7 +282,30 @@ fun QrScannerDialog(
                                 onCameraBound = { boundCamera = it },
                                 onCameraError = { cameraError = it },
                                 onRawBarcode = { raw ->
-                                    if (QrScriptCodec.decodePackage(raw) != null) {
+                                    val partHeader = QrScriptCodec.parsePartHeader(raw)
+                                    if (partHeader != null) {
+                                        val now = System.currentTimeMillis()
+                                        val partKey = "${partHeader.groupId}:${partHeader.index}:${partHeader.total}"
+                                        val alreadyHaveThisPart = expectedPartTotal == partHeader.total &&
+                                            collectedPartIndices.contains(partHeader.index)
+                                        if (alreadyHaveThisPart) {
+                                            if (now - lastWarnMs > 1500L) {
+                                                lastWarnMs = now
+                                                statusText = "Part ${partHeader.index}/${partHeader.total} already scanned — aim at remaining part(s)"
+                                            }
+                                            false
+                                        } else if (partKey == lastPartKey && now - lastPartMs < 1200L) {
+                                            false
+                                        } else {
+                                            lastPartKey = partKey
+                                            lastPartMs = now
+                                            val willComplete = (partHeader.total == 1) ||
+                                                (expectedPartTotal == partHeader.total &&
+                                                    (collectedPartIndices + partHeader.index).size >= partHeader.total)
+                                            onQrScanned(raw)
+                                            willComplete
+                                        }
+                                    } else if (QrScriptCodec.decodePackage(raw) != null) {
                                         onQrScanned(raw)
                                         true
                                     } else {
@@ -314,20 +354,79 @@ fun QrScannerDialog(
                     }
                 }
 
-                // ---- Footer Guidance ----
+                // ---- Footer Guidance & Multi-Part Progress ----
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     color = EditoraSurface2
                 ) {
-                    Text(
-                        text = statusText,
-                        color = EditoraTextMuted,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center,
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                    )
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (expectedPartTotal > 1) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    for (idx in 1..expectedPartTotal.coerceAtMost(10)) {
+                                        val collected = collectedPartIndices.contains(idx)
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (collected) EditoraSuccessGreen.copy(alpha = 0.2f) else EditoraSurface,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (collected) EditoraSuccessGreen else EditoraBorder
+                                            )
+                                        ) {
+                                            Text(
+                                                text = "$idx",
+                                                color = if (collected) EditoraSuccessGreen else EditoraTextMuted,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                    if (expectedPartTotal > 10) {
+                                        Text(
+                                            text = "…/$expectedPartTotal",
+                                            color = EditoraTextMuted,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.align(Alignment.CenterVertically)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "Reset",
+                                    color = EditoraAccentCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            lastPartKey = ""
+                                            statusText = "Align the editoraPRO QR code inside the frame"
+                                            onResetPendingParts()
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = statusText,
+                            color = EditoraTextMuted,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         }
@@ -343,6 +442,7 @@ private fun CameraQrPreviewView(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val latestOnRawBarcode by rememberUpdatedState(onRawBarcode)
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val previewView = remember {
@@ -414,7 +514,7 @@ private fun CameraQrPreviewView(
                                 val zxingText = decodeFrameWithZxing(imageProxy, zxingReader, zxingHints)
                                 if (!zxingText.isNullOrBlank()) {
                                     mainExecutor.execute {
-                                        if (!delivered.get() && onRawBarcode(zxingText)) {
+                                        if (!delivered.get() && latestOnRawBarcode(zxingText)) {
                                             delivered.set(true)
                                         }
                                     }
@@ -447,7 +547,7 @@ private fun CameraQrPreviewView(
                                     val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
                                     if (!raw.isNullOrBlank()) {
                                         mainExecutor.execute {
-                                            if (!delivered.get() && onRawBarcode(raw)) {
+                                            if (!delivered.get() && latestOnRawBarcode(raw)) {
                                                 delivered.set(true)
                                             }
                                         }
