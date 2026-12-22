@@ -19,7 +19,8 @@ import kotlin.math.abs
 enum class BackgroundTaskKind {
     VIDEO_EXPORT,
     IMAGE_EXPORT,
-    PREVIEW_PROXY
+    PREVIEW_PROXY,
+    CLIP_TRIM_EXPORT
 }
 
 data class ExportCoordinatorState(
@@ -37,9 +38,9 @@ data class ExportCoordinatorState(
 
 /**
  * Application-scoped coordinator bridging StudioViewModel and ExportForegroundService.
- * Runs video exports, still image exports, and preview proxy builds on a process-level
- * supervised CoroutineScope so tasks keep executing seamlessly when the user minimizes
- * the app or switches to another app, with boosted OS execution priority during active exports.
+ * Runs video exports, still image exports, preview proxy builds, and standalone clip trim exports
+ * on a process-level supervised CoroutineScope so tasks keep executing seamlessly when the user
+ * minimizes the app or switches to another app, with boosted OS execution priority during active exports.
  */
 class ExportExecutionCoordinator(context: Context) {
 
@@ -98,11 +99,14 @@ class ExportExecutionCoordinator(context: Context) {
             taskId = currentTaskId
         )
 
-        ExportForegroundService.start(appContext, title)
+        ExportForegroundService.start(appContext, title, kind)
 
         val launched = coordinatorScope.launch {
             val originalPriority = Process.getThreadPriority(Process.myTid())
-            if (kind == BackgroundTaskKind.VIDEO_EXPORT || kind == BackgroundTaskKind.PREVIEW_PROXY) {
+            if (kind == BackgroundTaskKind.VIDEO_EXPORT ||
+                kind == BackgroundTaskKind.PREVIEW_PROXY ||
+                kind == BackgroundTaskKind.CLIP_TRIM_EXPORT
+            ) {
                 runCatching {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
                 }
@@ -175,6 +179,7 @@ class ExportExecutionCoordinator(context: Context) {
 
     fun completeTask(successMessage: String) {
         val completedTitle = _state.value.title
+        val completedKind = _state.value.kind
         _state.update { cur ->
             cur.copy(
                 isRunning = false,
@@ -188,12 +193,14 @@ class ExportExecutionCoordinator(context: Context) {
             context = appContext,
             title = completedTitle,
             message = successMessage,
-            isError = false
+            isError = false,
+            taskKind = completedKind
         )
     }
 
     fun failTask(errorMessage: String) {
         val failedTitle = _state.value.title
+        val failedKind = _state.value.kind
         _state.update { cur ->
             cur.copy(
                 isRunning = false,
@@ -206,7 +213,8 @@ class ExportExecutionCoordinator(context: Context) {
             context = appContext,
             title = failedTitle,
             message = errorMessage,
-            isError = true
+            isError = true,
+            taskKind = failedKind
         )
     }
 
