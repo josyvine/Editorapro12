@@ -39,6 +39,7 @@ import com.vineyard.editoraPRO.app.data.model.AppState
 import com.vineyard.editoraPRO.app.data.model.MaskPinMode
 import com.vineyard.editoraPRO.app.data.model.OutputMode
 import com.vineyard.editoraPRO.app.data.model.SavedQrScriptEntry
+import com.vineyard.editoraPRO.app.data.model.TrimExportOptions
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccent
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
@@ -112,11 +113,29 @@ fun StudioScreen(
     onDeleteQrEntry: (String) -> Unit = {},
     onDownloadQrToGallery: (SavedQrScriptEntry) -> Unit = {},
     onGetQrShareUri: (SavedQrScriptEntry) -> Uri? = { null },
+    onGetQrShareUris: (SavedQrScriptEntry) -> ArrayList<Uri> = { entry ->
+        val u = onGetQrShareUri(entry)
+        if (u != null) arrayListOf(u) else arrayListOf()
+    },
     onOpenQrScanner: () -> Unit = {},
     onCloseQrScanner: () -> Unit = {},
     onQrScanned: (String) -> Unit = {},
+    onResetQrPendingParts: () -> Unit = {},
     onImportQrFromImage: (Uri) -> Unit = {},
     onDismissQrInstruction: () -> Unit = {},
+    onOpenClipTrimmer: (Int) -> Unit = {},
+    onCloseClipTrimmer: () -> Unit = {},
+    onSelectTrimmerSegment: (String?) -> Unit = {},
+    onSplitTrimmerAtTime: (Float) -> Unit = {},
+    onDeleteSelectedTrimmerSegment: () -> Unit = {},
+    onToggleRemoveTrimmerSegment: (String) -> Unit = {},
+    onUndoTrimmerAction: () -> Unit = {},
+    onResetTrimmerSegments: () -> Unit = {},
+    onSetTrimmerExportSheetOpen: (Boolean) -> Unit = {},
+    onUpdateTrimmerExportOptions: (TrimExportOptions) -> Unit = {},
+    onStartStandaloneTrimExport: () -> Unit = {},
+    onCancelStandaloneTrimExport: () -> Unit = {},
+    onSaveTrimmedClipToGallery: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -176,7 +195,8 @@ fun StudioScreen(
                 onToggleQrGenerationEnabled = onToggleQrGenerationEnabled,
                 onOpenQrGallery = onOpenQrGallery,
                 onOpenQrScanner = onOpenQrScanner,
-                onImportQrFromImage = onImportQrFromImage
+                onImportQrFromImage = onImportQrFromImage,
+                onOpenClipTrimmer = onOpenClipTrimmer
             )
             else -> Step3ExportPane(
                 state = state,
@@ -211,7 +231,7 @@ fun StudioScreen(
         }
     }
 
-    // ---- Dialog Overlays: QR Gallery, Live QR Scanner, and QR Instruction Popup ----
+    // ---- Dialog Overlays: QR Gallery, Live QR Scanner, QR Instruction Popup, and Clip Trimmer ----
 
     if (state.isQrGalleryOpen) {
         QrGalleryDialog(
@@ -221,14 +241,19 @@ fun StudioScreen(
             onDismiss = onCloseQrGallery,
             onDelete = onDeleteQrEntry,
             onDownloadToGallery = onDownloadQrToGallery,
-            onGetShareUri = onGetQrShareUri
+            onGetShareUri = onGetQrShareUri,
+            lastQrStatusMessage = state.lastQrStatusMessage,
+            onGetShareUris = onGetQrShareUris
         )
     }
 
     if (state.isQrScannerOpen) {
         QrScannerDialog(
             onQrScanned = onQrScanned,
-            onDismiss = onCloseQrScanner
+            onDismiss = onCloseQrScanner,
+            collectedPartIndices = state.qrScanCollectedParts.keys,
+            expectedPartTotal = state.qrScanExpectedTotal,
+            onResetPendingParts = onResetQrPendingParts
         )
     }
 
@@ -236,6 +261,25 @@ fun StudioScreen(
         QrInstructionDialog(
             info = instruction,
             onDismiss = onDismissQrInstruction
+        )
+    }
+
+    if (state.clipTrimmer.isOpen) {
+        ClipTrimmerDialog(
+            state = state.clipTrimmer,
+            onDismiss = onCloseClipTrimmer,
+            onSelectSegment = onSelectTrimmerSegment,
+            onSplitAtTime = onSplitTrimmerAtTime,
+            onDeleteSelectedSegment = onDeleteSelectedTrimmerSegment,
+            onToggleRemoveSegment = onToggleRemoveTrimmerSegment,
+            onUndo = onUndoTrimmerAction,
+            onResetSegments = onResetTrimmerSegments,
+            onSetExportSheetOpen = onSetTrimmerExportSheetOpen,
+            onUpdateExportOptions = onUpdateTrimmerExportOptions,
+            onStartExport = onStartStandaloneTrimExport,
+            onCancelExport = onCancelStandaloneTrimExport,
+            onSaveToGallery = onSaveTrimmedClipToGallery,
+            onShowToast = onShowToast
         )
     }
 }
