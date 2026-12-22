@@ -111,6 +111,13 @@ data class AppState(
     val selectedQrEntry: SavedQrScriptEntry? = null,
     val isQrScannerOpen: Boolean = false,
     val pendingQrInstruction: QrInstructionInfo? = null,
+    val lastQrStatusMessage: String? = null,
+    val qrScanPendingGroupId: String? = null,
+    val qrScanCollectedParts: Map<Int, String> = emptyMap(),
+    val qrScanExpectedTotal: Int = 0,
+
+    // Standalone User Video Trimmer (Read-Only Secondary Export)
+    val clipTrimmer: ClipTrimmerState = ClipTrimmerState(),
 
     // Zero-Click Object & Motion Tracking (Step 1 Ref & Step 2 Clips)
     val refTrackingReport: ClipTrackingReport? = null,
