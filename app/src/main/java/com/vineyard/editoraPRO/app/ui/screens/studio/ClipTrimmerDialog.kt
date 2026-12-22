@@ -430,12 +430,14 @@ fun ClipTrimmerDialog(
                                         text = "Minimize",
                                         onClick = onDismiss,
                                         tone = EditoraButtonTone.SECONDARY,
+                                        testTag = "trimmer_export_minimize_btn",
                                         modifier = Modifier.weight(1f)
                                     )
                                     EditoraButton(
                                         text = "Cancel",
                                         onClick = onCancelExport,
                                         tone = EditoraButtonTone.DANGER,
+                                        testTag = "trimmer_export_cancel_btn",
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -472,6 +474,7 @@ fun ClipTrimmerDialog(
                                         onClick = onSaveToGallery,
                                         enabled = !state.isSavingToGallery,
                                         tone = EditoraButtonTone.PRIMARY,
+                                        testTag = "trimmer_save_gallery_btn",
                                         modifier = Modifier.weight(1f)
                                     )
                                     EditoraButton(
@@ -490,6 +493,7 @@ fun ClipTrimmerDialog(
                                             }
                                         },
                                         tone = EditoraButtonTone.SECONDARY,
+                                        testTag = "trimmer_share_btn",
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -1064,6 +1068,7 @@ private fun TrimExportSettingsDialog(
                     text = "Export HD Secondary Video",
                     onClick = onStartExport,
                     tone = EditoraButtonTone.PRIMARY,
+                    testTag = "trimmer_start_export_btn",
                     modifier = Modifier.fillMaxWidth()
                 )
             }
