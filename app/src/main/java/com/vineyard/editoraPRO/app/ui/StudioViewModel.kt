@@ -10,6 +10,8 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.SystemClock
@@ -24,6 +26,7 @@ import com.vineyard.editoraPRO.app.ads.RewardedAdManager
 import com.vineyard.editoraPRO.app.data.model.ApiKeyEntry
 import com.vineyard.editoraPRO.app.data.model.AppState
 import com.vineyard.editoraPRO.app.data.model.ClipAsset
+import com.vineyard.editoraPRO.app.data.model.ClipTrimmerState
 import com.vineyard.editoraPRO.app.data.model.CustomVisionModelInfo
 import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
 import com.vineyard.editoraPRO.app.data.model.CustomVisionSlotProfile
@@ -46,6 +49,10 @@ import com.vineyard.editoraPRO.app.data.model.Stage2PlanResult
 import com.vineyard.editoraPRO.app.data.model.ThinkingLevel
 import com.vineyard.editoraPRO.app.data.model.TokenUsageSnapshot
 import com.vineyard.editoraPRO.app.data.model.TrackingExportFormatter
+import com.vineyard.editoraPRO.app.data.model.TrimExportOptions
+import com.vineyard.editoraPRO.app.data.model.TrimResolutionPreset
+import com.vineyard.editoraPRO.app.data.model.TrimSegment
+import com.vineyard.editoraPRO.app.data.model.TrimTimelineThumbnail
 import com.vineyard.editoraPRO.app.data.model.UsageStage
 import com.vineyard.editoraPRO.app.data.remote.ModelPricingCatalog
 import com.vineyard.editoraPRO.app.domain.engine.ExternalStudioScriptHelper
@@ -53,12 +60,15 @@ import com.vineyard.editoraPRO.app.domain.engine.ScriptAudioOrigin
 import com.vineyard.editoraPRO.app.domain.export.BackgroundOptimizationHelper
 import com.vineyard.editoraPRO.app.domain.export.BackgroundTaskKind
 import com.vineyard.editoraPRO.app.domain.export.PreviewProxyRenderer
+import com.vineyard.editoraPRO.app.domain.export.StandaloneClipTrimmerExporter
 import com.vineyard.editoraPRO.app.domain.export.WatermarkOverlayHelper
 import com.vineyard.editoraPRO.app.domain.media.BeatDetector
 import com.vineyard.editoraPRO.app.domain.media.FrameExtractor
 import com.vineyard.editoraPRO.app.domain.media.FramePixelStats
 import com.vineyard.editoraPRO.app.domain.media.InspectionSheetBuilder
+import com.vineyard.editoraPRO.app.domain.media.TimelineThumbnailExtractor
 import com.vineyard.editoraPRO.app.domain.share.QrBitmapCodec
+import com.vineyard.editoraPRO.app.domain.share.QrEncodeResult
 import com.vineyard.editoraPRO.app.domain.share.QrScriptCodec
 import com.vineyard.editoraPRO.app.domain.vision.MaskPatchTracker
 import com.vineyard.editoraPRO.app.security.NativeBridge
@@ -111,9 +121,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val qrRepo = app.qrScriptRepository
     private val rewardedAdManager = RewardedAdManager(app)
     private val prettyJson = Json { prettyPrint = true; encodeDefaults = true; ignoreUnknownKeys = true }
+    private val compactJson = Json { prettyPrint = false; encodeDefaults = false; ignoreUnknownKeys = true }
 
     private val services = StudioServiceContainer(app) { msg -> appendLog(msg) }
     private val previewProxyRenderer = PreviewProxyRenderer(app, services.videoExporter)
+    private val clipTrimmerExporter = StandaloneClipTrimmerExporter(app) { msg -> appendLog(msg) }
     private val audioPlayer = AudioPreviewPlayer()
     private val drawMutex = Mutex()
     private val contactClient by lazy { OkHttpClient() }
@@ -137,6 +149,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var seekJob: Job? = null
     private var previewProxyJob: Job? = null
     private var exportJob: Job? = null
+    private var trimThumbJob: Job? = null
+    private var trimExportJob: Job? = null
+    private var trimThumbnailCache: List<TrimTimelineThumbnail> = emptyList()
     private var bakedPinIds: List<String> = emptyList()
 
     init {
@@ -384,6 +399,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun handleBackPress(): Boolean {
         val st = _uiState.value
+        if (st.clipTrimmer.isExportSheetOpen) {
+            setTrimmerExportSheetOpen(false)
+            return true
+        }
+        if (st.clipTrimmer.isOpen) {
+            closeClipTrimmer()
+            return true
+        }
         if (st.pendingQrInstruction != null) {
             dismissQrInstructionPopup()
             return true
@@ -2007,6 +2030,560 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(externalScriptInput = script) }
     }
 
+    // ---- Standalone User Video Trimmer (Read-Only Secondary Export) ----
+
+    fun openClipTrimmer(clipIndex: Int) {
+        val st = _uiState.value
+        val clip = st.userClips.getOrNull(clipIndex) ?: return
+        if (clip.isImage) return
+        if (!clip.localFile.exists()) {
+            showToast("Video file is unavailable.")
+            return
+        }
+
+        val currentTrim = st.clipTrimmer
+        if (currentTrim.isExporting) {
+            if (currentTrim.clipId == clip.id) {
+                _uiState.update { it.copy(clipTrimmer = it.clipTrimmer.copy(isOpen = true)) }
+            } else {
+                _uiState.update { it.copy(clipTrimmer = it.clipTrimmer.copy(isOpen = true)) }
+                showToast("A trim export is running in background.")
+            }
+            return
+        }
+
+        trimThumbJob?.cancel()
+        val oldThumbs = trimThumbnailCache
+        trimThumbnailCache = emptyList()
+        val safeDur = clip.durationSec.coerceAtLeast(0.1f)
+        val initialSeg = TrimSegment(
+            id = UUID.randomUUID().toString(),
+            startSec = 0f,
+            endSec = safeDur,
+            isRemoved = false
+        )
+        val defaultBitrate = estimateDefaultTrimBitrateMbps(clip.width, clip.height)
+        _uiState.update {
+            it.copy(
+                clipTrimmer = ClipTrimmerState(
+                    isOpen = true,
+                    clipId = clip.id,
+                    clipName = clip.name,
+                    sourceFile = clip.localFile,
+                    sourceUri = Uri.fromFile(clip.localFile),
+                    sourceWidth = clip.width,
+                    sourceHeight = clip.height,
+                    sourceDurationSec = safeDur,
+                    sourceHasAudio = clip.hasAudio,
+                    sourceFps = 30,
+                    segments = listOf(initialSeg),
+                    selectedSegmentId = initialSeg.id,
+                    undoStack = emptyList(),
+                    thumbnails = emptyList(),
+                    isLoadingThumbnails = true,
+                    exportOptions = TrimExportOptions(
+                        resolution = TrimResolutionPreset.SOURCE,
+                        fps = 30,
+                        bitrateMbps = defaultBitrate,
+                        includeAudio = clip.hasAudio
+                    )
+                )
+            )
+        }
+
+        if (oldThumbs.isNotEmpty()) {
+            viewModelScope.launch {
+                delay(150L)
+                TimelineThumbnailExtractor.recycleAll(oldThumbs)
+            }
+        }
+
+        trimThumbJob = viewModelScope.launch {
+            val detectedFps = withContext(Dispatchers.IO) { probeSourceVideoFps(clip.localFile) }
+            val normalizedFps = normalizeTrimFps(detectedFps)
+            _uiState.update { cur ->
+                if (cur.clipTrimmer.clipId == clip.id && !cur.clipTrimmer.isExporting) {
+                    cur.copy(
+                        clipTrimmer = cur.clipTrimmer.copy(
+                            sourceFps = detectedFps,
+                            exportOptions = cur.clipTrimmer.exportOptions.copy(fps = normalizedFps)
+                        )
+                    )
+                } else cur
+            }
+
+            try {
+                val extracted = TimelineThumbnailExtractor.extractThumbnails(
+                    file = clip.localFile,
+                    durationSec = safeDur,
+                    maxCount = 48,
+                    thumbHeightPx = 96,
+                    onBatch = { partialList ->
+                        if (_uiState.value.clipTrimmer.clipId == clip.id) {
+                            trimThumbnailCache = partialList
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    clipTrimmer = cur.clipTrimmer.copy(
+                                        thumbnails = partialList,
+                                        isLoadingThumbnails = true
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+                if (_uiState.value.clipTrimmer.clipId == clip.id) {
+                    trimThumbnailCache = extracted
+                    _uiState.update { cur ->
+                        cur.copy(
+                            clipTrimmer = cur.clipTrimmer.copy(
+                                thumbnails = extracted,
+                                isLoadingThumbnails = false
+                            )
+                        )
+                    }
+                } else {
+                    TimelineThumbnailExtractor.recycleAll(extracted)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                appendLog("Trimmer thumbnail extraction error: ${err.message}")
+                _uiState.update { cur ->
+                    if (cur.clipTrimmer.clipId == clip.id) {
+                        cur.copy(
+                            clipTrimmer = cur.clipTrimmer.copy(isLoadingThumbnails = false)
+                        )
+                    } else cur
+                }
+            }
+        }
+    }
+
+    fun closeClipTrimmer() {
+        val currentTrim = _uiState.value.clipTrimmer
+        if (currentTrim.isExporting) {
+            _uiState.update {
+                it.copy(
+                    clipTrimmer = it.clipTrimmer.copy(
+                        isOpen = false,
+                        isExportSheetOpen = false
+                    )
+                )
+            }
+            showToast("Trim export continues in background.")
+            return
+        }
+        trimThumbJob?.cancel()
+        trimThumbJob = null
+        val oldThumbs = trimThumbnailCache
+        trimThumbnailCache = emptyList()
+        _uiState.update {
+            it.copy(clipTrimmer = ClipTrimmerState())
+        }
+        if (oldThumbs.isNotEmpty()) {
+            viewModelScope.launch {
+                delay(150L)
+                TimelineThumbnailExtractor.recycleAll(oldThumbs)
+            }
+        }
+    }
+
+    fun selectTrimmerSegment(segmentId: String?) {
+        _uiState.update { cur ->
+            cur.copy(clipTrimmer = cur.clipTrimmer.copy(selectedSegmentId = segmentId))
+        }
+    }
+
+    fun splitTrimmerAtTime(timeSec: Float) {
+        val trim = _uiState.value.clipTrimmer
+        if (trim.isExporting || trim.segments.isEmpty()) return
+        val minMargin = 0.20f
+        val targetIdx = trim.segments.indexOfFirst { seg ->
+            timeSec > (seg.startSec + minMargin) && timeSec < (seg.endSec - minMargin)
+        }
+        if (targetIdx < 0) {
+            showToast("Move playhead inside a segment away from cut edges to split.")
+            return
+        }
+        val seg = trim.segments[targetIdx]
+        val left = seg.copy(endSec = timeSec)
+        val right = TrimSegment(
+            id = UUID.randomUUID().toString(),
+            startSec = timeSec,
+            endSec = seg.endSec,
+            isRemoved = seg.isRemoved
+        )
+        val nextSegments = trim.segments.toMutableList().apply {
+            set(targetIdx, left)
+            add(targetIdx + 1, right)
+        }
+        val nextUndo = (trim.undoStack + listOf(trim.segments)).takeLast(40)
+        _uiState.update { cur ->
+            cur.copy(
+                clipTrimmer = cur.clipTrimmer.copy(
+                    segments = nextSegments,
+                    selectedSegmentId = right.id,
+                    undoStack = nextUndo,
+                    exportedFile = null,
+                    exportedUri = null,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun deleteSelectedTrimmerSegment() {
+        val trim = _uiState.value.clipTrimmer
+        val selId = trim.selectedSegmentId ?: return
+        toggleRemoveTrimmerSegment(selId)
+    }
+
+    fun toggleRemoveTrimmerSegment(segmentId: String) {
+        val trim = _uiState.value.clipTrimmer
+        if (trim.isExporting) return
+        val idx = trim.segments.indexOfFirst { it.id == segmentId }
+        if (idx < 0) return
+        val target = trim.segments[idx]
+        if (!target.isRemoved) {
+            val remainingKept = trim.segments.count { !it.isRemoved && it.id != segmentId }
+            if (remainingKept == 0) {
+                showToast("At least 1 segment must stay kept.")
+                return
+            }
+        }
+        val nextSegments = trim.segments.toMutableList().apply {
+            set(idx, target.copy(isRemoved = !target.isRemoved))
+        }
+        val nextUndo = (trim.undoStack + listOf(trim.segments)).takeLast(40)
+        _uiState.update { cur ->
+            cur.copy(
+                clipTrimmer = cur.clipTrimmer.copy(
+                    segments = nextSegments,
+                    undoStack = nextUndo,
+                    exportedFile = null,
+                    exportedUri = null,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun undoTrimmerAction() {
+        val trim = _uiState.value.clipTrimmer
+        if (trim.isExporting || trim.undoStack.isEmpty()) return
+        val restored = trim.undoStack.last()
+        val nextUndo = trim.undoStack.dropLast(1)
+        val validSel = trim.selectedSegmentId?.takeIf { id -> restored.any { it.id == id } }
+            ?: restored.firstOrNull()?.id
+        _uiState.update { cur ->
+            cur.copy(
+                clipTrimmer = cur.clipTrimmer.copy(
+                    segments = restored,
+                    selectedSegmentId = validSel,
+                    undoStack = nextUndo,
+                    exportedFile = null,
+                    exportedUri = null,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun resetTrimmerSegments() {
+        val trim = _uiState.value.clipTrimmer
+        if (trim.isExporting || trim.sourceDurationSec <= 0f) return
+        val full = TrimSegment(
+            id = UUID.randomUUID().toString(),
+            startSec = 0f,
+            endSec = trim.sourceDurationSec,
+            isRemoved = false
+        )
+        val nextUndo = (trim.undoStack + listOf(trim.segments)).takeLast(40)
+        _uiState.update { cur ->
+            cur.copy(
+                clipTrimmer = cur.clipTrimmer.copy(
+                    segments = listOf(full),
+                    selectedSegmentId = full.id,
+                    undoStack = nextUndo,
+                    exportedFile = null,
+                    exportedUri = null,
+                    errorMessage = null
+                )
+            )
+        }
+        showToast("Trim cuts cleared.")
+    }
+
+    fun setTrimmerExportSheetOpen(open: Boolean) {
+        _uiState.update { cur ->
+            cur.copy(clipTrimmer = cur.clipTrimmer.copy(isExportSheetOpen = open))
+        }
+    }
+
+    fun updateTrimmerExportOptions(options: TrimExportOptions) {
+        _uiState.update { cur ->
+            cur.copy(clipTrimmer = cur.clipTrimmer.copy(exportOptions = options))
+        }
+    }
+
+    fun startStandaloneTrimExport() {
+        val trim = _uiState.value.clipTrimmer
+        val srcFile = trim.sourceFile
+        if (srcFile == null || !srcFile.exists()) {
+            showToast("Source video file is unavailable.")
+            return
+        }
+        if (trim.isExporting) {
+            showToast("Trim export is already running.")
+            return
+        }
+        val kept = trim.keptSegments
+        if (kept.isEmpty()) {
+            showToast("Select at least one kept segment to export.")
+            return
+        }
+
+        val optionsSnapshot = trim.exportOptions
+        val srcW = trim.sourceWidth
+        val srcH = trim.sourceHeight
+        val srcHasAudio = trim.sourceHasAudio
+        val clipName = trim.clipName
+        val keptDur = trim.keptDurationSec
+        val expectedFrames = ceil(keptDur * optionsSnapshot.fps.coerceIn(15, 60)).toInt().coerceAtLeast(1)
+        val (targetW, targetH) = clipTrimmerExporter.resolveOutputDimensions(srcW, srcH, optionsSnapshot.resolution)
+        val initialFrameTxt = "Frame 0 / $expectedFrames"
+        val initialEtaTxt = "Calculating..."
+        val lastStatusEmitMs = AtomicLong(0L)
+        val lastFrameEmitMs = AtomicLong(0L)
+        val lastStatusMsg = AtomicReference("Preparing HD trim export...")
+
+        trimExportJob?.cancel()
+        trimExportJob = exportCoordinator.launchTask(
+            kind = BackgroundTaskKind.CLIP_TRIM_EXPORT,
+            title = "Trimming HD (${targetW}x${targetH})",
+            initialStatus = "Preparing HD trim export...",
+            initialProgress = 0.02f,
+            initialFrameText = initialFrameTxt,
+            initialEtaText = initialEtaTxt
+        ) {
+            _uiState.update { cur ->
+                cur.copy(
+                    clipTrimmer = cur.clipTrimmer.copy(
+                        isExportSheetOpen = false,
+                        isExporting = true,
+                        exportProgress = 0.02f,
+                        exportStatusText = "Preparing HD trim export...",
+                        exportFrameText = initialFrameTxt,
+                        exportEtaText = initialEtaTxt,
+                        exportedFile = null,
+                        exportedUri = null,
+                        errorMessage = null
+                    ),
+                    isIgnoringBatteryOptimizations = BackgroundOptimizationHelper.isIgnoringBatteryOptimizations(app)
+                )
+            }
+            try {
+                appendLog(
+                    "Starting standalone background trim export for $clipName " +
+                        "(${targetW}x${targetH} @ ${optionsSnapshot.fps}fps, ${optionsSnapshot.bitrateMbps}Mbps, ${kept.size} kept segment(s), ${"%.2f".format(keptDur)}s). Source clip untouched."
+                )
+                val res = clipTrimmerExporter.exportTrimmedVideo(
+                    sourceFile = srcFile,
+                    sourceWidth = srcW,
+                    sourceHeight = srcH,
+                    sourceHasAudio = srcHasAudio,
+                    keptSegments = kept,
+                    options = optionsSnapshot,
+                    onProgress = { prog, msg ->
+                        val now = SystemClock.elapsedRealtime()
+                        val msgChanged = msg != lastStatusMsg.get()
+                        if (msgChanged || prog >= 0.99f || (now - lastStatusEmitMs.get()) >= 250L) {
+                            lastStatusMsg.set(msg)
+                            lastStatusEmitMs.set(now)
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    clipTrimmer = cur.clipTrimmer.copy(
+                                        exportProgress = prog,
+                                        exportStatusText = msg
+                                    )
+                                )
+                            }
+                            exportCoordinator.reportProgress(progress = prog, statusText = msg)
+                        }
+                    },
+                    onFrameProgress = { done, total, etaSec ->
+                        val now = SystemClock.elapsedRealtime()
+                        if (done <= 1 || done >= total || (now - lastFrameEmitMs.get()) >= 250L) {
+                            lastFrameEmitMs.set(now)
+                            val frameTxt = "Frame $done / $total"
+                            val etaTxt = formatEtaText(etaSec)
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    clipTrimmer = cur.clipTrimmer.copy(
+                                        exportFrameText = frameTxt,
+                                        exportEtaText = etaTxt
+                                    )
+                                )
+                            }
+                            exportCoordinator.reportProgress(
+                                progress = _uiState.value.clipTrimmer.exportProgress,
+                                frameText = frameTxt,
+                                etaText = etaTxt
+                            )
+                        }
+                    }
+                )
+                _uiState.update { cur ->
+                    cur.copy(
+                        clipTrimmer = cur.clipTrimmer.copy(
+                            isExporting = false,
+                            exportProgress = 1f,
+                            exportStatusText = "Trimmed HD video exported!",
+                            exportFrameText = "Complete",
+                            exportEtaText = "0s left",
+                            exportedFile = res.file,
+                            exportedUri = res.shareUri,
+                            exportedWidth = res.width,
+                            exportedHeight = res.height,
+                            exportedDurationSec = res.durationSec,
+                            exportedSizeBytes = res.sizeBytes,
+                            errorMessage = null
+                        )
+                    )
+                }
+                exportCoordinator.completeTask("Trimmed HD MP4 exported!")
+                appendLog(
+                    "Standalone trim export finished: ${res.width}x${res.height}, " +
+                        "${"%.2f".format(res.durationSec)}s, ${"%.2f".format(res.sizeBytes / (1024.0 * 1024.0))} MB"
+                )
+                showToast("Trimmed HD video ready! Save or share inside trimmer.")
+            } catch (ce: CancellationException) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        clipTrimmer = cur.clipTrimmer.copy(
+                            isExporting = false,
+                            exportProgress = 0f,
+                            exportStatusText = "Trim export cancelled.",
+                            exportFrameText = "",
+                            exportEtaText = ""
+                        )
+                    )
+                }
+                appendLog("Standalone trim export cancelled by user.")
+                throw ce
+            } catch (err: Throwable) {
+                val msg = err.message ?: "Trim export failed"
+                _uiState.update { cur ->
+                    cur.copy(
+                        clipTrimmer = cur.clipTrimmer.copy(
+                            isExporting = false,
+                            exportStatusText = "Trim export error: $msg",
+                            exportFrameText = "",
+                            exportEtaText = "",
+                            errorMessage = msg
+                        )
+                    )
+                }
+                exportCoordinator.failTask("Trim export failed: $msg")
+                appendLog("Standalone trim export error: $msg")
+                showToast("Trim export failed: $msg")
+            }
+        }
+    }
+
+    fun cancelStandaloneTrimExport() {
+        exportCoordinator.cancelKind(BackgroundTaskKind.CLIP_TRIM_EXPORT)
+        trimExportJob?.cancel()
+        trimExportJob = null
+    }
+
+    fun saveTrimmedClipToGallery() {
+        val trim = _uiState.value.clipTrimmer
+        val file = trim.exportedFile
+        if (file == null || !file.exists()) {
+            showToast("Export the trimmed video first before saving.")
+            return
+        }
+        if (trim.isSavingToGallery) return
+        viewModelScope.launch {
+            _uiState.update { cur ->
+                cur.copy(clipTrimmer = cur.clipTrimmer.copy(isSavingToGallery = true))
+            }
+            try {
+                val savedUri = clipTrimmerExporter.saveToMoviesGallery(
+                    file,
+                    "editoraPRO_Trim_${System.currentTimeMillis()}.mp4"
+                )
+                if (savedUri != null) {
+                    showToast("Trimmed video saved to Movies/editoraPRO!")
+                    appendLog("Trimmed video saved to MediaStore: $savedUri")
+                } else {
+                    showToast("Could not save trimmed video to Gallery.")
+                }
+            } finally {
+                _uiState.update { cur ->
+                    cur.copy(clipTrimmer = cur.clipTrimmer.copy(isSavingToGallery = false))
+                }
+            }
+        }
+    }
+
+    fun onNotificationReturnedForTrimExport() {
+        _uiState.update { st ->
+            st.copy(
+                activeTab = MainTab.STUDIO,
+                wizardStep = 2,
+                step2SubStep = 1,
+                clipTrimmer = if (st.clipTrimmer.sourceFile != null) {
+                    st.clipTrimmer.copy(isOpen = true)
+                } else {
+                    st.clipTrimmer
+                }
+            )
+        }
+    }
+
+    private fun probeSourceVideoFps(file: File): Int {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        val fps = runCatching { fmt.getInteger(MediaFormat.KEY_FRAME_RATE) }
+                            .getOrElse { fmt.getFloat(MediaFormat.KEY_FRAME_RATE).roundToInt() }
+                        if (fps in 10..120) return fps
+                    }
+                    break
+                }
+            }
+            30
+        } catch (_: Throwable) {
+            30
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun normalizeTrimFps(rawFps: Int): Int {
+        val supported = listOf(24, 25, 30, 50, 60)
+        return supported.minByOrNull { abs(it - rawFps) } ?: 30
+    }
+
+    private fun estimateDefaultTrimBitrateMbps(w: Int, h: Int): Int {
+        val shortEdge = min(w.coerceAtLeast(1), h.coerceAtLeast(1))
+        return when {
+            shortEdge >= 2160 -> 35
+            shortEdge >= 1440 -> 20
+            shortEdge >= 1080 -> 12
+            shortEdge >= 720 -> 8
+            else -> 5
+        }
+    }
+
     // ---- QR Script + Instruction Sharing Actions ----
 
     fun toggleQrGenerationEnabled() {
@@ -2043,48 +2620,85 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun downloadQrEntryToGallery(entry: SavedQrScriptEntry) {
+    fun downloadQrEntryToGallery(entry: SavedQrScriptEntry, partIndex: Int? = null) {
         viewModelScope.launch {
-            var bmp: Bitmap? = null
             try {
-                bmp = withContext(Dispatchers.Default) {
-                    QrBitmapCodec.generateQrCardBitmap(
-                        payload = entry.qrPayload,
-                        title = entry.title,
-                        subtitle = entry.sourceLabel
-                    )
+                val parts = QrScriptCodec.splitStoredPayloads(entry.qrPayload)
+                if (parts.isEmpty()) {
+                    showToast("QR payload is empty.")
+                    return@launch
                 }
-                val fileName = "editoraPRO_QR_${System.currentTimeMillis()}.png"
-                val uri = services.imageExporter.saveBitmapToPicturesGallery(
-                    bitmap = bmp,
-                    format = ImageExportFormat.PNG,
-                    displayName = fileName
-                )
-                if (uri != null) {
-                    showToast("QR saved to Pictures/editoraPRO!")
-                    appendLog("QR image saved to gallery: $uri")
+                val ts = System.currentTimeMillis()
+                val indices = if (partIndex != null && partIndex in parts.indices) {
+                    listOf(partIndex)
+                } else {
+                    parts.indices.toList()
+                }
+                var savedCount = 0
+                for (idx in indices) {
+                    val badge = if (parts.size > 1) "Part ${idx + 1} / ${parts.size}" else null
+                    var bmp: Bitmap? = null
+                    try {
+                        bmp = withContext(Dispatchers.Default) {
+                            QrBitmapCodec.generateQrCardBitmap(
+                                payload = parts[idx],
+                                title = entry.title,
+                                subtitle = entry.sourceLabel,
+                                partBadge = badge
+                            )
+                        }
+                        val fileName = if (parts.size > 1) {
+                            "editoraPRO_QR_${ts}_p${idx + 1}of${parts.size}.png"
+                        } else {
+                            "editoraPRO_QR_${ts}.png"
+                        }
+                        val uri = services.imageExporter.saveBitmapToPicturesGallery(
+                            bitmap = bmp,
+                            format = ImageExportFormat.PNG,
+                            displayName = fileName
+                        )
+                        if (uri != null) {
+                            savedCount++
+                            appendLog("QR image saved to gallery: $uri")
+                        }
+                    } finally {
+                        bmp?.let { if (!it.isRecycled) it.recycle() }
+                    }
+                }
+                if (savedCount > 0) {
+                    showToast(
+                        if (savedCount > 1) "Saved $savedCount QR cards to Pictures/editoraPRO!"
+                        else "QR saved to Pictures/editoraPRO!"
+                    )
                 } else {
                     showToast("Failed to save QR image.")
                 }
             } catch (err: Throwable) {
                 appendLog("QR download error: ${err.message}")
                 showToast("QR download error: ${err.message}")
-            } finally {
-                bmp?.let { if (!it.isRecycled) it.recycle() }
             }
         }
     }
 
-    fun writeQrShareFileAndGetUri(entry: SavedQrScriptEntry): Uri? {
+    fun writeQrShareFileAndGetUri(entry: SavedQrScriptEntry, partIndex: Int = 0): Uri? {
+        val parts = QrScriptCodec.splitStoredPayloads(entry.qrPayload)
+        if (parts.isEmpty()) return null
+        val safeIdx = partIndex.coerceIn(0, parts.lastIndex)
+        val badge = if (parts.size > 1) "Part ${safeIdx + 1} / ${parts.size}" else null
         var bmp: Bitmap? = null
         return try {
             bmp = QrBitmapCodec.generateQrCardBitmap(
-                payload = entry.qrPayload,
+                payload = parts[safeIdx],
                 title = entry.title,
-                subtitle = entry.sourceLabel
+                subtitle = entry.sourceLabel,
+                partBadge = badge
             )
             val dir = File(app.cacheDir, "images").apply { mkdirs() }
-            val outFile = File(dir, "share_qr_${entry.id.take(8)}.png")
+            val outFile = File(
+                dir,
+                if (parts.size > 1) "share_qr_${entry.id.take(8)}_p${safeIdx + 1}.png"
+                else "share_qr_${entry.id.take(8)}.png"
+            )
             outFile.outputStream().use { out ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
                 out.flush()
@@ -2098,8 +2712,38 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun writeQrShareFilesAndGetUris(entry: SavedQrScriptEntry): ArrayList<Uri> {
+        val parts = QrScriptCodec.splitStoredPayloads(entry.qrPayload)
+        val out = ArrayList<Uri>(parts.size)
+        for (i in parts.indices) {
+            writeQrShareFileAndGetUri(entry, i)?.let { out.add(it) }
+        }
+        return out
+    }
+
     fun setQrScannerOpen(open: Boolean) {
-        _uiState.update { it.copy(isQrScannerOpen = open) }
+        _uiState.update {
+            if (!open) {
+                it.copy(
+                    isQrScannerOpen = false,
+                    qrScanPendingGroupId = null,
+                    qrScanCollectedParts = emptyMap(),
+                    qrScanExpectedTotal = 0
+                )
+            } else {
+                it.copy(isQrScannerOpen = true)
+            }
+        }
+    }
+
+    fun clearPendingQrScanParts() {
+        _uiState.update {
+            it.copy(
+                qrScanPendingGroupId = null,
+                qrScanCollectedParts = emptyMap(),
+                qrScanExpectedTotal = 0
+            )
+        }
     }
 
     fun dismissQrInstructionPopup() {
@@ -2107,6 +2751,57 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onQrRawPayloadScanned(rawPayload: String) {
+        val header = QrScriptCodec.parsePartHeader(rawPayload)
+        if (header != null) {
+            val st = _uiState.value
+            val baseMap = if (st.qrScanPendingGroupId == header.groupId && st.qrScanExpectedTotal == header.total) {
+                st.qrScanCollectedParts
+            } else {
+                emptyMap()
+            }
+            val updatedMap = baseMap.toMutableMap().apply {
+                put(header.index, rawPayload)
+            }
+            if (updatedMap.size < header.total) {
+                _uiState.update {
+                    it.copy(
+                        qrScanPendingGroupId = header.groupId,
+                        qrScanCollectedParts = updatedMap,
+                        qrScanExpectedTotal = header.total
+                    )
+                }
+                showToast("Scanned QR Part ${header.index}/${header.total} (${updatedMap.size}/${header.total} collected). Scan remaining part(s).")
+                appendLog("Multi-QR scan progress: group=${header.groupId}, part ${header.index}/${header.total} (${updatedMap.size}/${header.total}).")
+                return
+            }
+
+            val orderedParts = (1..header.total).mapNotNull { updatedMap[it] }
+            val decodedMulti = QrScriptCodec.decodePackageParts(orderedParts)
+            if (decodedMulti == null) {
+                clearPendingQrScanParts()
+                showToast("Could not reassemble multi-part QR script.")
+                appendLog("Multi-QR reassembly failed for group=${header.groupId}.")
+                return
+            }
+            _uiState.update {
+                it.copy(
+                    externalScriptInput = decodedMulti.scriptText,
+                    isQrScannerOpen = false,
+                    qrScanPendingGroupId = null,
+                    qrScanCollectedParts = emptyMap(),
+                    qrScanExpectedTotal = 0,
+                    pendingQrInstruction = QrInstructionInfo(
+                        title = decodedMulti.title,
+                        instruction = decodedMulti.instruction,
+                        sourceLabel = decodedMulti.sourceLabel
+                    )
+                )
+            }
+            appendLog("Loaded script & instructions from ${header.total}-part QR (${decodedMulti.title}).")
+            showToast("All ${header.total} QR parts loaded! Read instructions & tap Run.")
+            return
+        }
+
         val decoded = QrScriptCodec.decodePackage(rawPayload)
         if (decoded == null) {
             showToast("Unsupported or unreadable QR code.")
@@ -2116,6 +2811,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 externalScriptInput = decoded.scriptText,
                 isQrScannerOpen = false,
+                qrScanPendingGroupId = null,
+                qrScanCollectedParts = emptyMap(),
+                qrScanExpectedTotal = 0,
                 pendingQrInstruction = QrInstructionInfo(
                     title = decoded.title,
                     instruction = decoded.instruction,
@@ -2176,31 +2874,52 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     ?.take(42)
                     ?: "${cur.outputMode.label} Edit (${cur.userClips.size} clip(s))"
 
-                val payload = QrScriptCodec.encodePackage(
-                    title = title,
-                    instruction = finalInstruction,
-                    scriptText = canonicalScript,
-                    sourceLabel = sourceLabel
-                )
-                if (payload == null) {
-                    appendLog("QR warning: script exceeds single QR capacity even after compression.")
-                    return@launch
+                val encodeResult = withContext(Dispatchers.Default) {
+                    QrScriptCodec.encodePackageResult(
+                        title = title,
+                        instruction = finalInstruction,
+                        scriptText = canonicalScript,
+                        sourceLabel = sourceLabel
+                    )
                 }
-                val entry = SavedQrScriptEntry(
-                    id = UUID.randomUUID().toString(),
-                    title = title,
-                    instruction = finalInstruction,
-                    scriptText = canonicalScript,
-                    qrPayload = payload,
-                    sourceLabel = sourceLabel,
-                    createdAtMs = System.currentTimeMillis(),
-                    payloadHash = QrScriptCodec.sha256Short(canonicalScript)
-                )
-                val updated = withContext(Dispatchers.IO) { qrRepo.saveOrGetExisting(entry) }
-                _uiState.update { it.copy(savedQrEntries = updated) }
-                appendLog("Saved QR script card: \"$title\" (${payload.length} chars compressed).")
+                when (encodeResult) {
+                    is QrEncodeResult.Failure -> {
+                        _uiState.update { it.copy(lastQrStatusMessage = encodeResult.reason) }
+                        appendLog("QR warning: ${encodeResult.reason}")
+                        showToast("QR not generated: ${encodeResult.reason}")
+                    }
+                    is QrEncodeResult.Success -> {
+                        val storedPayload = encodeResult.parts.joinToString(QrScriptCodec.PART_SEPARATOR)
+                        val entry = SavedQrScriptEntry(
+                            id = UUID.randomUUID().toString(),
+                            title = title,
+                            instruction = finalInstruction,
+                            scriptText = canonicalScript,
+                            qrPayload = storedPayload,
+                            sourceLabel = sourceLabel,
+                            createdAtMs = System.currentTimeMillis(),
+                            payloadHash = QrScriptCodec.sha256Short(canonicalScript)
+                        )
+                        val updated = withContext(Dispatchers.IO) { qrRepo.saveOrGetExisting(entry) }
+                        _uiState.update {
+                            it.copy(
+                                savedQrEntries = updated,
+                                lastQrStatusMessage = null
+                            )
+                        }
+                        if (encodeResult.parts.size > 1) {
+                            appendLog("Saved ${encodeResult.parts.size}-part QR script card: \"$title\" (${encodeResult.totalChars} chars compressed).")
+                            showToast("Saved ${encodeResult.parts.size}-part QR script card!")
+                        } else {
+                            appendLog("Saved QR script card: \"$title\" (${encodeResult.totalChars} chars compressed).")
+                        }
+                    }
+                }
             } catch (err: Throwable) {
-                appendLog("QR packaging skipped: ${err.message}")
+                val reason = err.message ?: "QR packaging error"
+                _uiState.update { it.copy(lastQrStatusMessage = reason) }
+                appendLog("QR packaging skipped: $reason")
+                showToast("QR error: $reason")
             }
         }
     }
@@ -2299,6 +3018,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val encodedPlanJson = prettyJson.encodeToString(planJson)
+                val compactPlanJson = compactJson.encodeToString(planJson)
                 _uiState.update {
                     it.copy(
                         canvasWidth = canvasW,
@@ -2396,7 +3116,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 saveQrPackageIfEnabled(
                     rawInstruction = parsed.instruction,
-                    canonicalJson = encodedPlanJson,
+                    canonicalJson = compactPlanJson,
                     codeText = parsed.code,
                     sourceLabel = "Offline Script (No API)"
                 )
@@ -2810,7 +3530,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         hasUnbakedMaskEdits = false
                     )
                 }
-                val finalPlanJson = prettyJson.encodeToString(
+                val finalPlanJson = compactJson.encodeToString(
                     planJson.copy(
                         aspectWidth = aw,
                         aspectHeight = ah,
@@ -4154,11 +4874,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeStageJob?.cancel()
         trackingJob?.cancel()
         seekJob?.cancel()
+        trimThumbJob?.cancel()
         audioPlayer.stop()
         playbackJob?.cancel()
         if (!exportCoordinator.isTaskActive()) {
             previewProxyJob?.cancel()
             exportJob?.cancel()
+            trimExportJob?.cancel()
+            TimelineThumbnailExtractor.recycleAll(trimThumbnailCache)
+            trimThumbnailCache = emptyList()
             previewProxyRenderer.clearProxyFiles()
             services.release()
         }
