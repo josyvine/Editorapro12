@@ -319,7 +319,7 @@ class StandaloneClipTrimmerExporter(
                     ch = makeEven(shortEdge)
                     cw = makeEven((shortEdge * aspect).roundToInt())
                 }
-                if (runCatching { caps.isSizeAndRateSupported(cw, ch, fps.toDouble()) }.getOrDefault(false)) {
+                if (runCatching { caps.areSizeAndRateSupported(cw, ch, fps.toDouble()) }.getOrDefault(false)) {
                     val range = caps.bitrateRange
                     val bps = (reqBitrateMbps * 1_000_000).coerceIn(range.lower, range.upper)
                     return NegotiatedVideoParams(cw, ch, fps, bps)
@@ -875,7 +875,7 @@ class StandaloneClipTrimmerExporter(
                                                 } else -1L
                                                 onProgress(
                                                     startBaseProgress + frac * (0.98f - startBaseProgress),
-                                                    "Exporting part ${segIdx + 1}/${segments.size} (${encW}x${encH})..."
+                                                    "Exporting part ${segIdx + 1}/${segments.size} (${outW}x${outH})..."
                                                 )
                                                 onFrameProgress(outputFrames, max(outputFrames, totalExpectedFrames), etaSec)
                                             }
