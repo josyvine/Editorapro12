@@ -43,7 +43,8 @@ object QrBitmapCodec {
         payload: String,
         title: String,
         subtitle: String,
-        sizePx: Int = 960
+        sizePx: Int = 960,
+        partBadge: String? = null
     ): Bitmap {
         val cardW = sizePx.coerceIn(600, 1440)
         val headerH = (cardW * 0.16f).toInt()
@@ -51,6 +52,7 @@ object QrBitmapCodec {
         val qrPadding = (cardW * 0.06f).toInt()
         val qrSize = cardW - (qrPadding * 2)
         val cardH = headerH + qrSize + footerH
+        val cleanBadge = partBadge?.trim()?.takeIf { it.isNotEmpty() }
 
         val outBmp = Bitmap.createBitmap(cardW, cardH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(outBmp)
@@ -72,6 +74,29 @@ object QrBitmapCodec {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         canvas.drawText("editoraPRO • AI Edit QR Preset", qrPadding.toFloat(), headerH * 0.36f, brandPaint)
+
+        if (cleanBadge != null) {
+            val badgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(15, 23, 42)
+                textSize = cardW * 0.024f
+                textAlign = Paint.Align.CENTER
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val padH = cardW * 0.022f
+            val badgeW = badgeTextPaint.measureText(cleanBadge) + padH * 2f
+            val badgeTop = headerH * 0.14f
+            val badgeBottom = headerH * 0.46f
+            val badgeRight = (cardW - qrPadding).toFloat()
+            val badgeLeft = badgeRight - badgeW
+            val badgeRect = RectF(badgeLeft, badgeTop, badgeRight, badgeBottom)
+            val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(34, 211, 238)
+            }
+            canvas.drawRoundRect(badgeRect, (badgeBottom - badgeTop) * 0.5f, (badgeBottom - badgeTop) * 0.5f, badgeBgPaint)
+            val fm = badgeTextPaint.fontMetrics
+            val baseline = (badgeTop + badgeBottom) * 0.5f - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText(cleanBadge, badgeRect.centerX(), baseline, badgeTextPaint)
+        }
 
         val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -108,7 +133,11 @@ object QrBitmapCodec {
             textAlign = Paint.Align.CENTER
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        val footerText = "${subtitle.ifBlank { "No-API Preset" }}  •  Scan in editoraPRO → No-API Mode"
+        val footerText = if (cleanBadge != null) {
+            "$cleanBadge  •  Scan all parts in editoraPRO → No-API Mode"
+        } else {
+            "${subtitle.ifBlank { "No-API Preset" }}  •  Scan in editoraPRO → No-API Mode"
+        }
         canvas.drawText(
             footerText,
             cardW / 2f,
