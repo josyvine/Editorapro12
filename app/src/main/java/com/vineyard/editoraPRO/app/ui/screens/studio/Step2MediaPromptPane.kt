@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material3.DropdownMenu
@@ -89,6 +90,7 @@ import com.vineyard.editoraPRO.app.ui.theme.EditoraTerminalBg
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun Step2MediaPromptPane(
@@ -122,6 +124,7 @@ fun Step2MediaPromptPane(
     onOpenQrGallery: () -> Unit = {},
     onOpenQrScanner: () -> Unit = {},
     onImportQrFromImage: (Uri) -> Unit = {},
+    onOpenClipTrimmer: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -266,12 +269,52 @@ fun Step2MediaPromptPane(
                                         onRemove = { onRemoveUserClip(indexed.index) },
                                         onMoveLeft = { onMoveUserClip(indexed.index, indexed.index - 1) },
                                         onMoveRight = { onMoveUserClip(indexed.index, indexed.index + 1) },
+                                        onOpenTrimmer = { onOpenClipTrimmer(indexed.index) },
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
                                 repeat(3 - rowItems.size) {
                                     Spacer(modifier = Modifier.weight(1f))
                                 }
+                            }
+                        }
+                    }
+
+                    if (state.clipTrimmer.isExporting && !state.clipTrimmer.isOpen) {
+                        val trimPct = (state.clipTrimmer.exportProgress * 100f).roundToInt().coerceIn(0, 100)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(role = Role.Button) {
+                                    val idx = state.userClips.indexOfFirst { it.id == state.clipTrimmer.clipId }
+                                        .takeIf { it >= 0 } ?: state.userClips.indexOfFirst { !it.isImage }
+                                    if (idx >= 0) onOpenClipTrimmer(idx)
+                                },
+                            shape = RoundedCornerShape(10.dp),
+                            color = EditoraAccentCyan.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, EditoraAccentCyan.copy(alpha = 0.45f))
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "HD trim export running in background ($trimPct%) • Tap to view",
+                                    color = EditoraAccentCyan,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                LinearProgressIndicator(
+                                    progress = { state.clipTrimmer.exportProgress.coerceIn(0f, 1f) },
+                                    color = EditoraAccentCyan,
+                                    trackColor = EditoraBorder,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                )
                             }
                         }
                     }
@@ -878,6 +921,7 @@ private fun ClipChipCard(
     onRemove: () -> Unit,
     onMoveLeft: () -> Unit,
     onMoveRight: () -> Unit,
+    onOpenTrimmer: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -898,7 +942,14 @@ private fun ClipChipCard(
                         .fillMaxWidth()
                         .height(58.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black),
+                        .background(Color.Black)
+                        .then(
+                            if (!clip.isImage) {
+                                Modifier.clickable(role = Role.Button) { onOpenTrimmer() }
+                            } else {
+                                Modifier
+                            }
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     if (clip.thumbnail != null) {
@@ -908,6 +959,22 @@ private fun ClipChipCard(
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
+                    }
+                    if (!clip.isImage) {
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.62f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "Play & Trim ${clip.name}",
+                                tint = EditoraAccentCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
                 Row(
