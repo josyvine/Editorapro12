@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -18,16 +19,40 @@ data class DecodedQrPackage(
     val sourceLabel: String
 )
 
+data class QrPartHeader(
+    val groupId: String,
+    val index: Int,
+    val total: Int,
+    val body: String
+)
+
+sealed class QrEncodeResult {
+    data class Success(
+        val parts: List<String>,
+        val totalChars: Int,
+        val compacted: Boolean
+    ) : QrEncodeResult()
+
+    data class Failure(
+        val reason: String
+    ) : QrEncodeResult()
+}
+
 /**
  * Dual-payload QR codec that packages User 2 setup instructions + executable JS/JSON scripts
  * into high-capacity QR-Alphanumeric payloads using GZIP compression + Base45 (RFC 9285).
- * Base45 leverages QR's native Alphanumeric mode (~4,296 char capacity vs 2,953 for Byte mode),
- * fitting standard 8-12 KB scripts cleanly inside a single scannable QR code.
+ * Automatically compacts and, if still oversized for a single QR code, splits losslessly into
+ * numbered multi-part QR cards (EPQR2:<group>:<idx>:<total>:<base45Chunk>).
  */
 object QrScriptCodec {
 
+    const val PART_SEPARATOR = "\n"
+
     private const val PAYLOAD_PREFIX = "EPQR1:"
+    private const val MULTI_PART_PREFIX = "EPQR2:"
     private const val MAX_QR_ALPHANUMERIC_CHARS = 4250
+    private const val MAX_MULTI_PART_BODY_CHARS = 4200
+    private const val MAX_MULTI_QR_PARTS = 20
     private const val BASE45_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
 
     private val json = Json {
@@ -49,63 +74,175 @@ object QrScriptCodec {
         scriptText: String,
         sourceLabel: String
     ): String? {
-        val cleanScript = scriptText.trim()
-        if (cleanScript.isBlank()) return null
-
-        val rawAttempt = compressAndEncode(
-            WireQrPayload(
-                t = title.trim().take(64),
-                i = instruction.trim(),
-                s = cleanScript,
-                src = sourceLabel.trim().take(40)
-            )
-        )
-        if (rawAttempt.length <= MAX_QR_ALPHANUMERIC_CHARS) {
-            return rawAttempt
-        }
-
-        // Lossless line-indentation trim if full formatted script exceeds single QR capacity
-        val compactScript = cleanScript
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString("\n")
-
-        val compactAttempt = compressAndEncode(
-            WireQrPayload(
-                t = title.trim().take(64),
-                i = instruction.trim().take(480),
-                s = compactScript,
-                src = sourceLabel.trim().take(40)
-            )
-        )
-        return if (compactAttempt.length <= MAX_QR_ALPHANUMERIC_CHARS) {
-            compactAttempt
-        } else {
-            null
+        return when (val res = encodePackageResult(title, instruction, scriptText, sourceLabel)) {
+            is QrEncodeResult.Success -> if (res.parts.size == 1) res.parts.first() else null
+            is QrEncodeResult.Failure -> null
         }
     }
 
-    fun decodePackage(rawQrPayload: String): DecodedQrPackage? {
-        val trimmed = rawQrPayload.trim()
-        if (trimmed.isBlank()) return null
-
-        if (trimmed.startsWith(PAYLOAD_PREFIX)) {
-            return runCatching {
-                val b45Body = trimmed.removePrefix(PAYLOAD_PREFIX)
-                val gzBytes = decodeBase45(b45Body)
-                val jsonStr = gunzip(gzBytes)
-                val wire = json.decodeFromString<WireQrPayload>(jsonStr)
-                if (wire.s.isBlank()) return null
-                DecodedQrPackage(
-                    title = wire.t.ifBlank { "Shared editoraPRO Script" },
-                    instruction = wire.i.ifBlank { "Follow Step 2 media upload and tap Run Offline." },
-                    scriptText = wire.s,
-                    sourceLabel = wire.src.ifBlank { "QR Preset" }
-                )
-            }.getOrNull()
+    fun encodePackageResult(
+        title: String,
+        instruction: String,
+        scriptText: String,
+        sourceLabel: String
+    ): QrEncodeResult {
+        val cleanScript = scriptText.trim()
+        if (cleanScript.isBlank()) {
+            return QrEncodeResult.Failure("Script content is empty.")
         }
 
+        val cleanTitle = title.trim().take(64)
+        val cleanInstruction = instruction.trim()
+        val cleanSource = sourceLabel.trim().take(40)
+
+        return try {
+            // 1. Raw single-QR attempt (exact formatting preserved)
+            val rawBase45 = compressToBase45(
+                WireQrPayload(
+                    t = cleanTitle,
+                    i = cleanInstruction,
+                    s = cleanScript,
+                    src = cleanSource
+                )
+            )
+            val rawSingle = PAYLOAD_PREFIX + rawBase45
+            if (rawSingle.length <= MAX_QR_ALPHANUMERIC_CHARS) {
+                return QrEncodeResult.Success(
+                    parts = listOf(rawSingle),
+                    totalChars = rawSingle.length,
+                    compacted = false
+                )
+            }
+
+            // 2. Lossless compaction (safe comment strip + blank/indent trim)
+            val compactScript = compactScriptForQr(cleanScript)
+            val compactInstrFull = compactInstructionText(cleanInstruction)
+            val compactBase45Full = compressToBase45(
+                WireQrPayload(
+                    t = cleanTitle,
+                    i = compactInstrFull,
+                    s = compactScript,
+                    src = cleanSource
+                )
+            )
+            val compactSingleFull = PAYLOAD_PREFIX + compactBase45Full
+            if (compactSingleFull.length <= MAX_QR_ALPHANUMERIC_CHARS) {
+                return QrEncodeResult.Success(
+                    parts = listOf(compactSingleFull),
+                    totalChars = compactSingleFull.length,
+                    compacted = true
+                )
+            }
+
+            // 3. Try trimmed instruction to squeeze borderline scripts into 1 QR
+            if (compactInstrFull.length > 480) {
+                val compactBase45ShortInstr = compressToBase45(
+                    WireQrPayload(
+                        t = cleanTitle,
+                        i = compactInstrFull.take(480),
+                        s = compactScript,
+                        src = cleanSource
+                    )
+                )
+                val compactSingleShort = PAYLOAD_PREFIX + compactBase45ShortInstr
+                if (compactSingleShort.length <= MAX_QR_ALPHANUMERIC_CHARS) {
+                    return QrEncodeResult.Success(
+                        parts = listOf(compactSingleShort),
+                        totalChars = compactSingleShort.length,
+                        compacted = true
+                    )
+                }
+            }
+
+            // 4. Multi-QR split using the smaller full-instruction payload (preserves everything)
+            val useCompacted = compactBase45Full.length <= rawBase45.length
+            val chosenBase45 = if (useCompacted) compactBase45Full else rawBase45
+            val chunks = chosenBase45.chunked(MAX_MULTI_PART_BODY_CHARS)
+            if (chunks.size > MAX_MULTI_QR_PARTS) {
+                return QrEncodeResult.Failure(
+                    "Script needs ${chunks.size} QR parts (max $MAX_MULTI_QR_PARTS supported)."
+                )
+            }
+
+            val groupId = sha256Short(cleanScript).take(6).uppercase(Locale.US)
+            val total = chunks.size
+            val parts = chunks.mapIndexed { idx, bodyChunk ->
+                "$MULTI_PART_PREFIX$groupId:${idx + 1}:$total:$bodyChunk"
+            }
+            QrEncodeResult.Success(
+                parts = parts,
+                totalChars = chosenBase45.length,
+                compacted = useCompacted
+            )
+        } catch (err: Throwable) {
+            QrEncodeResult.Failure(err.message ?: "QR compression failed.")
+        }
+    }
+
+    fun splitStoredPayloads(storedPayload: String): List<String> {
+        if (storedPayload.isEmpty()) return emptyList()
+        return storedPayload
+            .split(PART_SEPARATOR)
+            .map { it.trim('\r') }
+            .filter { it.isNotEmpty() }
+    }
+
+    fun parsePartHeader(raw: String): QrPartHeader? {
+        val cleaned = raw.trim('\r', '\n')
+        if (!cleaned.startsWith(MULTI_PART_PREFIX)) return null
+        val segments = cleaned.split(':', limit = 5)
+        if (segments.size < 5) return null
+        val groupId = segments[1].trim()
+        val index = segments[2].trim().toIntOrNull() ?: return null
+        val total = segments[3].trim().toIntOrNull() ?: return null
+        val body = segments[4]
+        if (groupId.isBlank() || index < 1 || total < 1 || index > total || total > MAX_MULTI_QR_PARTS) {
+            return null
+        }
+        return QrPartHeader(
+            groupId = groupId,
+            index = index,
+            total = total,
+            body = body
+        )
+    }
+
+    fun decodePackageParts(parts: List<String>): DecodedQrPackage? {
+        if (parts.isEmpty()) return null
+        val parsedHeaders = parts.mapNotNull { parsePartHeader(it) }
+        if (parsedHeaders.size != parts.size) return null
+
+        val groupId = parsedHeaders.first().groupId
+        val total = parsedHeaders.first().total
+        if (parsedHeaders.any { it.groupId != groupId || it.total != total }) return null
+
+        val byIndex = parsedHeaders.associateBy { it.index }
+        if (byIndex.size != total) return null
+
+        val fullBase45 = StringBuilder()
+        for (idx in 1..total) {
+            val part = byIndex[idx] ?: return null
+            fullBase45.append(part.body)
+        }
+
+        return decodeBase45WirePackage(fullBase45.toString())
+    }
+
+    fun decodePackage(rawQrPayload: String): DecodedQrPackage? {
+        val cleaned = rawQrPayload.trim('\r', '\n')
+        if (cleaned.isEmpty()) return null
+
+        if (cleaned.startsWith(PAYLOAD_PREFIX)) {
+            val b45Body = cleaned.removePrefix(PAYLOAD_PREFIX)
+            return decodeBase45WirePackage(b45Body)
+        }
+
+        if (cleaned.startsWith(MULTI_PART_PREFIX)) {
+            val header = parsePartHeader(cleaned) ?: return null
+            return if (header.total == 1) decodeBase45WirePackage(header.body) else null
+        }
+
+        val trimmed = cleaned.trim()
         // Graceful fallback if scanning an uncompressed plain-text script QR
         if (trimmed.contains("===JSON_RESULT===") || trimmed.contains("renderFrame")) {
             val instrMarker = "===INSTRUCTION_RESULT==="
@@ -176,10 +313,140 @@ object QrScriptCodec {
         return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 
-    private fun compressAndEncode(wire: WireQrPayload): String {
+    private fun compactInstructionText(raw: String): String {
+        return raw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+    }
+
+    private fun compactScriptForQr(rawScript: String): String {
+        val codeMarker = "===CODE_RESULT==="
+        val cIdx = rawScript.indexOf(codeMarker)
+        if (cIdx < 0) {
+            return rawScript.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
+        }
+
+        val headerSection = rawScript.substring(0, cIdx + codeMarker.length)
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+
+        val codeSection = rawScript.substring(cIdx + codeMarker.length)
+        val compactedCode = stripSafeStandaloneComments(codeSection)
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("//") }
+            .joinToString("\n")
+
+        return "$headerSection\n$compactedCode"
+    }
+
+    private fun stripSafeStandaloneComments(code: String): String {
+        val sb = StringBuilder(code.length)
+        var i = 0
+        val len = code.length
+        var inSingle = false
+        var inDouble = false
+        var inTemplate = false
+        var inBlockComment = false
+        var escaped = false
+
+        while (i < len) {
+            val ch = code[i]
+            val next = if (i + 1 < len) code[i + 1] else '\u0000'
+
+            if (inBlockComment) {
+                if (ch == '*' && next == '/') {
+                    inBlockComment = false
+                    i += 2
+                    continue
+                }
+                if (ch == '\n') sb.append('\n')
+                i++
+                continue
+            }
+
+            if (inSingle) {
+                sb.append(ch)
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '\'') inSingle = false
+                i++
+                continue
+            }
+
+            if (inDouble) {
+                sb.append(ch)
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inDouble = false
+                i++
+                continue
+            }
+
+            if (inTemplate) {
+                sb.append(ch)
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '`') inTemplate = false
+                i++
+                continue
+            }
+
+            if (ch == '/' && next == '*') {
+                inBlockComment = true
+                i += 2
+                continue
+            }
+            if (ch == '\'') {
+                inSingle = true
+                sb.append(ch)
+                i++
+                continue
+            }
+            if (ch == '"') {
+                inDouble = true
+                sb.append(ch)
+                i++
+                continue
+            }
+            if (ch == '`') {
+                inTemplate = true
+                sb.append(ch)
+                i++
+                continue
+            }
+
+            sb.append(ch)
+            i++
+        }
+        return sb.toString()
+    }
+
+    private fun decodeBase45WirePackage(b45Body: String): DecodedQrPackage? {
+        return runCatching {
+            val gzBytes = decodeBase45(b45Body)
+            val jsonStr = gunzip(gzBytes)
+            val wire = json.decodeFromString<WireQrPayload>(jsonStr)
+            if (wire.s.isBlank()) return null
+            DecodedQrPackage(
+                title = wire.t.ifBlank { "Shared editoraPRO Script" },
+                instruction = wire.i.ifBlank { "Follow Step 2 media upload and tap Run Offline." },
+                scriptText = wire.s,
+                sourceLabel = wire.src.ifBlank { "QR Preset" }
+            )
+        }.getOrNull()
+    }
+
+    private fun compressToBase45(wire: WireQrPayload): String {
         val rawJson = json.encodeToString(wire)
         val compressed = gzip(rawJson.toByteArray(Charsets.UTF_8))
-        return PAYLOAD_PREFIX + encodeBase45(compressed)
+        return encodeBase45(compressed)
     }
 
     private fun gzip(data: ByteArray): ByteArray {
