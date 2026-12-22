@@ -30,10 +30,10 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Background Foreground Service keeping video export, still image export, and smooth
- * preview proxy generation running reliably while minimized or switching apps.
- * Displays live frame/ETA progress notifications with a direct Stop action and holds
- * a PARTIAL_WAKE_LOCK during active rendering to prevent device deep sleep.
+ * Background Foreground Service keeping video export, still image export, smooth
+ * preview proxy generation, and standalone clip trim exports running reliably while
+ * minimized or switching apps. Displays live frame/ETA progress notifications with a
+ * direct Stop action and holds a PARTIAL_WAKE_LOCK during active rendering.
  */
 class ExportForegroundService : Service() {
 
@@ -62,8 +62,12 @@ class ExportForegroundService : Service() {
             ?: coordinator?.state?.value?.title?.takeIf { it.isNotBlank() }
             ?: "editoraPRO Processing"
 
+        val intentKind = intent?.getStringExtra(EXTRA_TASK_KIND)
+            ?.let { raw -> runCatching { BackgroundTaskKind.valueOf(raw) }.getOrNull() }
+
         val initialState = coordinator?.state?.value ?: ExportCoordinatorState(
             isRunning = true,
+            kind = intentKind,
             title = initialTitle,
             statusText = "Preparing background task..."
         )
@@ -172,7 +176,7 @@ class ExportForegroundService : Service() {
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-            .setContentIntent(createOpenAppPendingIntent(this))
+            .setContentIntent(createOpenAppPendingIntent(this, state.kind))
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 "Stop",
@@ -213,14 +217,19 @@ class ExportForegroundService : Service() {
         private const val ONGOING_NOTIFICATION_ID = 1001
         private const val COMPLETION_NOTIFICATION_ID = 1002
         private const val REQUEST_CODE_OPEN_APP = 2001
+        private const val REQUEST_CODE_OPEN_APP_TRIM = 2003
         private const val REQUEST_CODE_STOP = 2002
         private const val ACTION_STOP = "com.vineyard.editoraPRO.app.action.STOP_EXPORT"
         private const val EXTRA_TITLE = "extra_export_title"
+        private const val EXTRA_TASK_KIND = "extra_export_task_kind"
 
-        fun start(context: Context, title: String) {
+        fun start(context: Context, title: String, taskKind: BackgroundTaskKind? = null) {
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, ExportForegroundService::class.java).apply {
                 putExtra(EXTRA_TITLE, title)
+                if (taskKind != null) {
+                    putExtra(EXTRA_TASK_KIND, taskKind.name)
+                }
             }
             runCatching {
                 ContextCompat.startForegroundService(appCtx, intent)
@@ -247,22 +256,31 @@ class ExportForegroundService : Service() {
             context: Context,
             title: String,
             message: String,
-            isError: Boolean
+            isError: Boolean,
+            taskKind: BackgroundTaskKind? = null
         ) {
             val appCtx = context.applicationContext
             stop(appCtx)
             if (!hasNotificationPermission(appCtx)) return
+
+            val isTrim = taskKind == BackgroundTaskKind.CLIP_TRIM_EXPORT
+            val notifTitle = when {
+                isTrim && isError -> "Trim Export Failed"
+                isTrim -> "Trim Export Complete"
+                isError -> "Export Failed"
+                else -> "Export Complete"
+            }
 
             val notification = NotificationCompat.Builder(appCtx, EditoraApp.EXPORT_NOTIFICATION_CHANNEL_ID)
                 .setSmallIcon(
                     if (isError) android.R.drawable.stat_notify_error
                     else android.R.drawable.stat_sys_download_done
                 )
-                .setContentTitle(if (isError) "Export Failed" else "Export Complete")
+                .setContentTitle(notifTitle)
                 .setContentText(message.ifBlank { title })
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .setContentIntent(createOpenAppPendingIntent(appCtx))
+                .setContentIntent(createOpenAppPendingIntent(appCtx, taskKind))
                 .build()
 
             runCatching {
@@ -270,14 +288,25 @@ class ExportForegroundService : Service() {
             }
         }
 
-        private fun createOpenAppPendingIntent(context: Context): PendingIntent {
+        private fun createOpenAppPendingIntent(
+            context: Context,
+            taskKind: BackgroundTaskKind? = null
+        ): PendingIntent {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(MainActivity.EXTRA_FROM_EXPORT_NOTIFICATION, true)
+                if (taskKind != null) {
+                    putExtra(MainActivity.EXTRA_EXPORT_TASK_KIND, taskKind.name)
+                }
+            }
+            val requestCode = if (taskKind == BackgroundTaskKind.CLIP_TRIM_EXPORT) {
+                REQUEST_CODE_OPEN_APP_TRIM
+            } else {
+                REQUEST_CODE_OPEN_APP
             }
             return PendingIntent.getActivity(
                 context,
-                REQUEST_CODE_OPEN_APP,
+                requestCode,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
