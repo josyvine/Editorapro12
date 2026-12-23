@@ -245,6 +245,7 @@ fun AppNavigation(
                                 onOpenQrScanner = { viewModel.setQrScannerOpen(true) },
                                 onCloseQrScanner = { viewModel.setQrScannerOpen(false) },
                                 onQrScanned = viewModel::onQrRawPayloadScanned,
+                                onQrsScanned = viewModel::onQrRawPayloadsScanned,
                                 onResetQrPendingParts = viewModel::clearPendingQrScanParts,
                                 onImportQrFromImage = viewModel::importQrCodeFromImage,
                                 onImportQrsFromImages = viewModel::importQrCodesFromImages,
