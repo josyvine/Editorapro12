@@ -81,6 +81,7 @@ fun ExternalScriptCard(
     onScriptChanged: (String) -> Unit,
     onRunOffline: () -> Unit,
     onShowToast: (String) -> Unit,
+    onImportQrsFromImages: (List<Uri>) -> Unit = { uris -> uris.forEach(onImportQrFromImage) },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -109,10 +110,10 @@ fun ExternalScriptCard(
     }
 
     val pickQrImageLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            onImportQrFromImage(uri)
+        contract = ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onImportQrsFromImages(uris)
         }
     }
 
