@@ -46,10 +46,12 @@ object QrBitmapCodec {
         sizePx: Int = 960,
         partBadge: String? = null
     ): Bitmap {
-        val cardW = sizePx.coerceIn(600, 1440)
+        // Use higher resolution automatically for dense Version 40 payloads so every module is >= 6px
+        val requestedW = if (sizePx == 960 && payload.length > 2600) 1280 else sizePx
+        val cardW = requestedW.coerceIn(600, 1440)
         val headerH = (cardW * 0.16f).toInt()
         val footerH = (cardW * 0.10f).toInt()
-        val qrPadding = (cardW * 0.06f).toInt()
+        val qrPadding = (cardW * 0.05f).toInt()
         val qrSize = cardW - (qrPadding * 2)
         val cardH = headerH + qrSize + footerH
         val cleanBadge = partBadge?.trim()?.takeIf { it.isNotEmpty() }
@@ -121,7 +123,7 @@ object QrBitmapCodec {
             color = Color.rgb(226, 232, 240)
         }
         canvas.drawRoundRect(
-            RectF(qrPadding.toFloat(), headerH + 6f, (cardW - qrPadding).toFloat(), (headerH + qrSize - 6).toFloat()),
+            RectF((qrPadding - 2).toFloat(), headerH + 4f, (cardW - qrPadding + 2).toFloat(), (headerH + qrSize - 4).toFloat()),
             16f,
             16f,
             borderPaint
@@ -150,24 +152,28 @@ object QrBitmapCodec {
 
     private fun renderSharpQrMatrix(payload: String, targetSizePx: Int): Bitmap {
         val ecLevel = if (payload.length <= 3350) ErrorCorrectionLevel.M else ErrorCorrectionLevel.L
-        val hints = mapOf(
+        val hints = mutableMapOf<EncodeHintType, Any>(
             EncodeHintType.ERROR_CORRECTION to ecLevel,
-            EncodeHintType.MARGIN to 2,
-            EncodeHintType.CHARACTER_SET to "UTF-8"
+            EncodeHintType.MARGIN to 4
         )
+        if (payload.any { it.code > 127 }) {
+            hints[EncodeHintType.CHARACTER_SET] = "UTF-8"
+        }
+
         val matrix = MultiFormatWriter().encode(payload, BarcodeFormat.QR_CODE, 0, 0, hints)
         val mW = matrix.width
         val mH = matrix.height
 
-        val bmp = Bitmap.createBitmap(targetSizePx, targetSizePx, Bitmap.Config.ARGB_8888)
+        val modulePx = max(1, min(targetSizePx / mW, targetSizePx / mH))
+        val drawW = modulePx * mW
+        val drawH = modulePx * mH
+        val canvasSize = max(targetSizePx, max(drawW, drawH))
+        val offsetX = (canvasSize - drawW) / 2
+        val offsetY = (canvasSize - drawH) / 2
+
+        val bmp = Bitmap.createBitmap(canvasSize, canvasSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.WHITE)
-
-        val moduleSize = min(targetSizePx.toFloat() / mW.toFloat(), targetSizePx.toFloat() / mH.toFloat())
-        val drawW = moduleSize * mW
-        val drawH = moduleSize * mH
-        val offsetX = (targetSizePx - drawW) / 2f
-        val offsetY = (targetSizePx - drawH) / 2f
 
         val blackPaint = Paint().apply {
             color = Color.BLACK
@@ -176,12 +182,12 @@ object QrBitmapCodec {
         }
 
         for (y in 0 until mH) {
-            val top = offsetY + y * moduleSize
-            val bottom = offsetY + (y + 1) * moduleSize
+            val top = (offsetY + y * modulePx).toFloat()
+            val bottom = (offsetY + (y + 1) * modulePx).toFloat()
             for (x in 0 until mW) {
                 if (matrix.get(x, y)) {
-                    val left = offsetX + x * moduleSize
-                    val right = offsetX + (x + 1) * moduleSize
+                    val left = (offsetX + x * modulePx).toFloat()
+                    val right = (offsetX + (x + 1) * modulePx).toFloat()
                     canvas.drawRect(left, top, right, bottom, blackPaint)
                 }
             }
@@ -191,16 +197,37 @@ object QrBitmapCodec {
 
     /**
      * Decodes a QR code from a user-selected gallery image Uri.
-     * Attempts ML Kit first (best for tilted/camera photos), then falls back to ZXing
-     * HybridBinarizer and GlobalHistogramBinarizer (best for dense Version 40 screenshots).
+     * Attempts ML Kit and ZXing on the full image first, then retries on the cropped
+     * card-body QR region (excluding dark header/footer bars) for dense Version 40 cards.
      */
     fun decodeQrFromUri(context: Context, uri: Uri): String? {
-        val bitmap = decodeSampledBitmap(context, uri, maxEdge = 1600) ?: return null
+        val bitmap = decodeSampledBitmap(context, uri, maxEdge = 2400) ?: return null
+        var croppedCardBody: Bitmap? = null
         return try {
-            decodeWithMlKit(bitmap) ?: decodeWithZxing(bitmap)
+            decodeWithMlKit(bitmap)
+                ?: decodeWithZxing(bitmap)
+                ?: run {
+                    croppedCardBody = cropQrCardBodyRegion(bitmap)
+                    val cropped = croppedCardBody ?: return@run null
+                    decodeWithMlKit(cropped) ?: decodeWithZxing(cropped)
+                }
         } finally {
+            croppedCardBody?.let { if (!it.isRecycled) it.recycle() }
             if (!bitmap.isRecycled) bitmap.recycle()
         }
+    }
+
+    private fun cropQrCardBodyRegion(bitmap: Bitmap): Bitmap? {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 120 || h < 160) return null
+        val top = (h * 0.13f).toInt().coerceIn(0, h - 1)
+        val bottom = (h * 0.91f).toInt().coerceIn(top + 1, h)
+        val cropH = bottom - top
+        if (cropH < 80) return null
+        return runCatching {
+            Bitmap.createBitmap(bitmap, 0, top, w, cropH)
+        }.getOrNull()
     }
 
     private fun decodeWithMlKit(bitmap: Bitmap): String? {
