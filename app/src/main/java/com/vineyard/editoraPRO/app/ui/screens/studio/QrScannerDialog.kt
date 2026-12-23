@@ -78,7 +78,9 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.multi.qrcode.QRCodeMultiReader
 import com.google.zxing.qrcode.QRCodeReader
 import com.vineyard.editoraPRO.app.domain.share.QrScriptCodec
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
@@ -93,7 +95,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Real-time CameraX QR Scanner overlay opened from the QR dropdown in ExternalScriptCard.
- * Supports both single-QR (EPQR1) and multi-part QR sequences (EPQR2), safely wrapping
+ * Supports single-QR (EPQR1), sequential multi-part QR (EPQR2), and multiple simultaneous
+ * QR codes visible in a single camera frame (e.g., paused video screen), safely wrapping
  * ML Kit initialization and falling back automatically to pure ZXing live YUV decoding.
  */
 @Composable
@@ -103,6 +106,7 @@ fun QrScannerDialog(
     collectedPartIndices: Set<Int> = emptySet(),
     expectedPartTotal: Int = 0,
     onResetPendingParts: () -> Unit = {},
+    onQrsScanned: (List<String>) -> Unit = { list -> list.forEach(onQrScanned) },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -115,14 +119,20 @@ fun QrScannerDialog(
     var cameraError by remember { mutableStateOf<String?>(null) }
     var statusText by remember { mutableStateOf("Align the editoraPRO QR code inside the frame") }
     var lastWarnMs by remember { mutableLongStateOf(0L) }
+    var lastGroupId by remember { mutableStateOf("") }
     var lastPartKey by remember { mutableStateOf("") }
     var lastPartMs by remember { mutableLongStateOf(0L) }
+    var lastBatchKey by remember { mutableStateOf("") }
+    var lastBatchMs by remember { mutableLongStateOf(0L) }
     var torchEnabled by remember { mutableStateOf(false) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
 
     LaunchedEffect(collectedPartIndices, expectedPartTotal) {
         if (expectedPartTotal > 1) {
             statusText = "Collected ${collectedPartIndices.size}/$expectedPartTotal parts — scan the next QR part"
+        } else if (expectedPartTotal == 0) {
+            lastGroupId = ""
+            lastBatchKey = ""
         }
     }
 
@@ -281,40 +291,123 @@ fun QrScannerDialog(
                             CameraQrPreviewView(
                                 onCameraBound = { boundCamera = it },
                                 onCameraError = { cameraError = it },
-                                onRawBarcode = { raw ->
-                                    val partHeader = QrScriptCodec.parsePartHeader(raw)
-                                    if (partHeader != null) {
-                                        val now = System.currentTimeMillis()
-                                        val partKey = "${partHeader.groupId}:${partHeader.index}:${partHeader.total}"
-                                        val alreadyHaveThisPart = expectedPartTotal == partHeader.total &&
-                                            collectedPartIndices.contains(partHeader.index)
-                                        if (alreadyHaveThisPart) {
+                                onRawBarcodes = { rawList ->
+                                    val unique = rawList.filter { it.isNotBlank() }.distinct()
+                                    if (unique.isEmpty()) {
+                                        false
+                                    } else if (unique.size == 1) {
+                                        val raw = unique.first()
+                                        val partHeader = QrScriptCodec.parsePartHeader(raw)
+                                        if (partHeader != null) {
+                                            val now = System.currentTimeMillis()
+                                            val partKey = "${partHeader.groupId}:${partHeader.index}:${partHeader.total}"
+                                            val alreadyHaveThisPart = expectedPartTotal == partHeader.total &&
+                                                (lastGroupId.isEmpty() || lastGroupId == partHeader.groupId) &&
+                                                collectedPartIndices.contains(partHeader.index)
+                                            if (alreadyHaveThisPart) {
+                                                if (now - lastWarnMs > 1500L) {
+                                                    lastWarnMs = now
+                                                    statusText = "Part ${partHeader.index}/${partHeader.total} already scanned — aim at remaining part(s)"
+                                                }
+                                                false
+                                            } else if (partKey == lastPartKey && now - lastPartMs < 1200L) {
+                                                false
+                                            } else {
+                                                lastGroupId = partHeader.groupId
+                                                lastPartKey = partKey
+                                                lastPartMs = now
+                                                val willComplete = (partHeader.total == 1) ||
+                                                    (expectedPartTotal == partHeader.total &&
+                                                        (collectedPartIndices + partHeader.index).size >= partHeader.total)
+                                                onQrScanned(raw)
+                                                willComplete
+                                            }
+                                        } else if (QrScriptCodec.decodePackage(raw) != null) {
+                                            onQrScanned(raw)
+                                            true
+                                        } else {
+                                            val now = System.currentTimeMillis()
                                             if (now - lastWarnMs > 1500L) {
                                                 lastWarnMs = now
-                                                statusText = "Part ${partHeader.index}/${partHeader.total} already scanned — aim at remaining part(s)"
+                                                statusText = "Not an editoraPRO preset QR — keep aiming at preset QR"
                                             }
                                             false
-                                        } else if (partKey == lastPartKey && now - lastPartMs < 1200L) {
-                                            false
-                                        } else {
-                                            lastPartKey = partKey
-                                            lastPartMs = now
-                                            val willComplete = (partHeader.total == 1) ||
-                                                (expectedPartTotal == partHeader.total &&
-                                                    (collectedPartIndices + partHeader.index).size >= partHeader.total)
-                                            onQrScanned(raw)
-                                            willComplete
                                         }
-                                    } else if (QrScriptCodec.decodePackage(raw) != null) {
-                                        onQrScanned(raw)
-                                        true
                                     } else {
                                         val now = System.currentTimeMillis()
-                                        if (now - lastWarnMs > 1500L) {
-                                            lastWarnMs = now
-                                            statusText = "Not an editoraPRO preset QR — keep aiming at preset QR"
+                                        val multiParts = unique.mapNotNull { raw ->
+                                            QrScriptCodec.parsePartHeader(raw)?.let { it to raw }
                                         }
-                                        false
+                                        if (multiParts.isNotEmpty()) {
+                                            val grouped = multiParts.groupBy { "${it.first.groupId}:${it.first.total}" }
+                                            val pendingKey = if (lastGroupId.isNotEmpty() && expectedPartTotal > 0) {
+                                                "$lastGroupId:$expectedPartTotal"
+                                            } else {
+                                                null
+                                            }
+                                            val completeEntry = grouped.entries.firstOrNull { (_, entries) ->
+                                                val total = entries.first().first.total
+                                                val groupId = entries.first().first.groupId
+                                                val existing = if (groupId == lastGroupId && total == expectedPartTotal) {
+                                                    collectedPartIndices
+                                                } else {
+                                                    emptySet()
+                                                }
+                                                (existing + entries.map { it.first.index }).size >= total
+                                            }
+                                            val chosenEntries = completeEntry?.value
+                                                ?: pendingKey?.let { grouped[it] }
+                                                ?: grouped.values.maxByOrNull { it.map { p -> p.first.index }.toSet().size }
+                                                ?: emptyList()
+
+                                            if (chosenEntries.isEmpty()) {
+                                                false
+                                            } else {
+                                                val groupId = chosenEntries.first().first.groupId
+                                                val total = chosenEntries.first().first.total
+                                                val visibleIndices = chosenEntries.map { it.first.index }.toSet()
+                                                val isSameGroup = (groupId == lastGroupId && total == expectedPartTotal)
+                                                val existingIndices = if (isSameGroup) collectedPartIndices else emptySet()
+                                                val newIndices = visibleIndices - existingIndices
+
+                                                if (isSameGroup && newIndices.isEmpty()) {
+                                                    if (now - lastWarnMs > 1500L) {
+                                                        lastWarnMs = now
+                                                        val shown = visibleIndices.sorted().joinToString(",")
+                                                        statusText = "Part(s) $shown/$total already scanned — aim at remaining part(s)"
+                                                    }
+                                                    false
+                                                } else {
+                                                    val batchKey = "$groupId:${visibleIndices.sorted().joinToString(",")}:$total"
+                                                    if (batchKey == lastBatchKey && now - lastBatchMs < 1200L) {
+                                                        false
+                                                    } else {
+                                                        lastGroupId = groupId
+                                                        lastBatchKey = batchKey
+                                                        lastBatchMs = now
+                                                        val orderedPayloads = chosenEntries
+                                                            .distinctBy { it.first.index }
+                                                            .sortedBy { it.first.index }
+                                                            .map { it.second }
+                                                        val willComplete = (existingIndices + visibleIndices).size >= total
+                                                        onQrsScanned(orderedPayloads)
+                                                        willComplete
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            val validPackages = unique.filter { QrScriptCodec.decodePackage(it) != null }
+                                            if (validPackages.isNotEmpty()) {
+                                                onQrsScanned(validPackages)
+                                                true
+                                            } else {
+                                                if (now - lastWarnMs > 1500L) {
+                                                    lastWarnMs = now
+                                                    statusText = "Not an editoraPRO preset QR — keep aiming at preset QR"
+                                                }
+                                                false
+                                            }
+                                        }
                                     }
                                 }
                             )
@@ -410,7 +503,9 @@ fun QrScannerDialog(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
                                         .clickable {
+                                            lastGroupId = ""
                                             lastPartKey = ""
+                                            lastBatchKey = ""
                                             statusText = "Align the editoraPRO QR code inside the frame"
                                             onResetPendingParts()
                                         }
@@ -438,11 +533,11 @@ fun QrScannerDialog(
 private fun CameraQrPreviewView(
     onCameraBound: (Camera) -> Unit,
     onCameraError: (String) -> Unit,
-    onRawBarcode: (String) -> Boolean
+    onRawBarcodes: (List<String>) -> Boolean
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val latestOnRawBarcode by rememberUpdatedState(onRawBarcode)
+    val latestOnRawBarcodes by rememberUpdatedState(onRawBarcodes)
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val previewView = remember {
@@ -463,7 +558,8 @@ private fun CameraQrPreviewView(
             )
         }.getOrNull()
     }
-    val zxingReader = remember { QRCodeReader() }
+    val zxingMultiReader = remember { QRCodeMultiReader() }
+    val zxingSingleReader = remember { QRCodeReader() }
     val zxingHints = remember {
         mapOf(
             DecodeHintType.TRY_HARDER to true,
@@ -511,10 +607,15 @@ private fun CameraQrPreviewView(
                         val activeScanner = if (useZxingFallback.get()) null else mlKitScanner
                         if (activeScanner == null) {
                             try {
-                                val zxingText = decodeFrameWithZxing(imageProxy, zxingReader, zxingHints)
-                                if (!zxingText.isNullOrBlank()) {
+                                val zxingTexts = decodeFramesWithZxing(
+                                    imageProxy = imageProxy,
+                                    multiReader = zxingMultiReader,
+                                    singleReader = zxingSingleReader,
+                                    hints = zxingHints
+                                )
+                                if (zxingTexts.isNotEmpty()) {
                                     mainExecutor.execute {
-                                        if (!delivered.get() && latestOnRawBarcode(zxingText)) {
+                                        if (!delivered.get() && latestOnRawBarcodes(zxingTexts)) {
                                             delivered.set(true)
                                         }
                                     }
@@ -544,10 +645,12 @@ private fun CameraQrPreviewView(
                             activeScanner.process(inputImage)
                                 .addOnSuccessListener { barcodes ->
                                     if (delivered.get()) return@addOnSuccessListener
-                                    val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
-                                    if (!raw.isNullOrBlank()) {
+                                    val raws = barcodes
+                                        .mapNotNull { it.rawValue?.takeIf { raw -> raw.isNotBlank() } }
+                                        .distinct()
+                                    if (raws.isNotEmpty()) {
                                         mainExecutor.execute {
-                                            if (!delivered.get() && latestOnRawBarcode(raw)) {
+                                            if (!delivered.get() && latestOnRawBarcodes(raws)) {
                                                 delivered.set(true)
                                             }
                                         }
@@ -593,14 +696,15 @@ private fun CameraQrPreviewView(
     )
 }
 
-private fun decodeFrameWithZxing(
+private fun decodeFramesWithZxing(
     imageProxy: ImageProxy,
-    reader: QRCodeReader,
+    multiReader: QRCodeMultiReader,
+    singleReader: QRCodeReader,
     hints: Map<DecodeHintType, Any>
-): String? {
+): List<String> {
     val w = imageProxy.width
     val h = imageProxy.height
-    if (w <= 0 || h <= 0 || imageProxy.planes.isEmpty()) return null
+    if (w <= 0 || h <= 0 || imageProxy.planes.isEmpty()) return emptyList()
 
     val plane = imageProxy.planes[0]
     val buf = plane.buffer
@@ -624,9 +728,30 @@ private fun decodeFrameWithZxing(
     }
 
     val source = PlanarYUVLuminanceSource(yBytes, w, h, 0, 0, w, h, false)
-    return runCatching {
-        reader.decode(BinaryBitmap(HybridBinarizer(source)), hints).text
-    }.also {
-        reader.reset()
-    }.getOrNull()
+    val results = LinkedHashSet<String>()
+
+    runCatching {
+        multiReader.decodeMultiple(BinaryBitmap(HybridBinarizer(source)), hints)
+            ?.forEach { r -> r?.text?.takeIf { it.isNotBlank() }?.let { results.add(it) } }
+    }
+    multiReader.reset()
+
+    if (results.isEmpty()) {
+        runCatching {
+            multiReader.decodeMultiple(BinaryBitmap(GlobalHistogramBinarizer(source)), hints)
+                ?.forEach { r -> r?.text?.takeIf { it.isNotBlank() }?.let { results.add(it) } }
+        }
+        multiReader.reset()
+    }
+
+    // Fallback to single-QR reader for dense single Version 40 QRs
+    if (results.isEmpty()) {
+        runCatching {
+            singleReader.decode(BinaryBitmap(HybridBinarizer(source)), hints)?.text
+                ?.takeIf { it.isNotBlank() }?.let { results.add(it) }
+        }
+        singleReader.reset()
+    }
+
+    return results.toList()
 }
