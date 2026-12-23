@@ -221,12 +221,14 @@ object ExternalStudioScriptHelper {
             "",
             GeminiPrompts.RUNTIME_DOC_STRING,
             "",
-            GeminiPrompts.ENGINE_SELECTION_RULES
+            GeminiPrompts.ENGINE_SELECTION_RULES,
+            "",
+            GeminiPrompts.QR_VIDEO_RENDERING_RULES
         ) + qrDirectiveLines + listOf(
             "",
             "CRITICAL ENGINEERING & QUALITY RULES (NOTHING HARDCODED):",
             "1. MATCH FILE ALIGNMENT BY NAME & INDEX: Map `clips[0]`..`clips[N-1]` strictly according to the ALIGNED USER MEDIA ORDER above (beginning -> middle -> end). If the user prompt requests removing or omitting unwanted clips, simply omit those clip indices from your timeline blueprint and renderFrame loops!",
-            "2. NO STRETCHED/SQUASHED PANELS: Always draw images/videos using `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` — NEVER raw stretched `ctx.drawImage(...)`!",
+            "2. NO STRETCHED/SQUASHED PANELS: Always draw images/videos using `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` — NEVER raw stretched `ctx.drawImage(...)`! (Exception: for QR image clips, preserve full uncropped aspect ratio with `ctx.drawImage` per the scannable QR rules above.)",
             "3. DYNAMIC SEGMENTATION CHOICE: Decide dynamically between `runtime.segmentMediaPipe` vs `runtime.segmentSam` (pass `{}` for zero-click auto-prompt, or `runtime.detectBoxes` + `runtime.segmentSam` for multi-subject scenes) per the Engine Selection Rules & User Prompt above — never hardcode! For still photos, `runtime.segmentSam(...)` automatically routes through the universal Slot 1 vision engine (or built-in EdgeSAM fallback if empty). Reuse a single consistent `(segW, segH)` per clip so mask caching is 100% instantaneous!",
             "4. SHADERS & COMPOSITING ISOLATION: Use `await runtime.runShader(...)` for FBM procedural skies/smoke, motion blur, bloom, flashes, and grading. PREMULTIPLIED ALPHA GLSL: On transparent shader outputs (`gl_FragColor = vec4(rgb, a)`), RGB MUST NEVER exceed Alpha (`rgb <= vec3(a)`). Always ensure `vec3 outRgb = clamp(rgb, 0.0, 1.0) * a; gl_FragColor = vec4(outRgb, a);` so glow/erosion edges never glitch into teal-green! Always perform `source-in`/`destination-in` tinting on an isolated `runtime.getCanvas(...)`, never directly on main `ctx`.",
             "5. RESOLUTION-INDEPENDENT SCALING, TIMING & DYNAMIC DURATION: Compute every size, coordinate, lineWidth, and font proportionally from `(width, height)`. Parameter `t` is in seconds (`0..duration`); never multiply `t * duration`. Inside `init(clips)`, scripts CAN call `runtime.setDuration(totalSec)` on the fly to dynamically size the timeline to the exact Reference Audio, Custom Audio, slowed clip duration, or sum of kept segments!${if (outputMode == OutputMode.IMAGE) " In Still Image Mode, set totalDurationSec: 1.0." else ""}",
