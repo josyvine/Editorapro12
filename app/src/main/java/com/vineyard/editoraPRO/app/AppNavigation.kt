@@ -247,6 +247,7 @@ fun AppNavigation(
                                 onQrScanned = viewModel::onQrRawPayloadScanned,
                                 onResetQrPendingParts = viewModel::clearPendingQrScanParts,
                                 onImportQrFromImage = viewModel::importQrCodeFromImage,
+                                onImportQrsFromImages = viewModel::importQrCodesFromImages,
                                 onDismissQrInstruction = viewModel::dismissQrInstructionPopup,
                                 onOpenClipTrimmer = viewModel::openClipTrimmer,
                                 onCloseClipTrimmer = viewModel::closeClipTrimmer,
