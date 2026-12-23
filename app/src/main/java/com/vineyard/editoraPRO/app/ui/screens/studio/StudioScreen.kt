@@ -122,6 +122,7 @@ fun StudioScreen(
     onQrScanned: (String) -> Unit = {},
     onResetQrPendingParts: () -> Unit = {},
     onImportQrFromImage: (Uri) -> Unit = {},
+    onImportQrsFromImages: (List<Uri>) -> Unit = { uris -> uris.forEach(onImportQrFromImage) },
     onDismissQrInstruction: () -> Unit = {},
     onOpenClipTrimmer: (Int) -> Unit = {},
     onCloseClipTrimmer: () -> Unit = {},
@@ -196,6 +197,7 @@ fun StudioScreen(
                 onOpenQrGallery = onOpenQrGallery,
                 onOpenQrScanner = onOpenQrScanner,
                 onImportQrFromImage = onImportQrFromImage,
+                onImportQrsFromImages = onImportQrsFromImages,
                 onOpenClipTrimmer = onOpenClipTrimmer
             )
             else -> Step3ExportPane(
