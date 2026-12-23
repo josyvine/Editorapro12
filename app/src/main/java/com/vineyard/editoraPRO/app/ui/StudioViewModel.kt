@@ -2843,6 +2843,87 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun importQrCodesFromImages(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            importQrCodeFromImage(uris.first())
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val decodedPayloads = mutableListOf<String>()
+                var failedCount = 0
+                withContext(Dispatchers.IO) {
+                    for (uri in uris) {
+                        val rawText = runCatching { QrBitmapCodec.decodeQrFromUri(app, uri) }.getOrNull()
+                        if (rawText.isNullOrBlank()) {
+                            failedCount++
+                        } else {
+                            decodedPayloads.add(rawText)
+                        }
+                    }
+                }
+                if (decodedPayloads.isEmpty()) {
+                    showToast("No readable QR code found in the selected images.")
+                    return@launch
+                }
+
+                // If the selected batch forms a complete multi-part EPQR2 group, reassemble immediately
+                val multiParts = decodedPayloads.mapNotNull { raw ->
+                    QrScriptCodec.parsePartHeader(raw)?.let { it to raw }
+                }
+                val completeGroup = multiParts
+                    .groupBy { "${it.first.groupId}:${it.first.total}" }
+                    .values
+                    .firstOrNull { group ->
+                        val expectedTotal = group.first().first.total
+                        group.map { it.first.index }.toSet().size >= expectedTotal
+                    }
+
+                if (completeGroup != null) {
+                    val expectedTotal = completeGroup.first().first.total
+                    val byIndex = completeGroup.associate { it.first.index to it.second }
+                    val orderedParts = (1..expectedTotal).mapNotNull { byIndex[it] }
+                    val decodedMulti = QrScriptCodec.decodePackageParts(orderedParts)
+                    if (decodedMulti != null) {
+                        _uiState.update {
+                            it.copy(
+                                externalScriptInput = decodedMulti.scriptText,
+                                isQrScannerOpen = false,
+                                qrScanPendingGroupId = null,
+                                qrScanCollectedParts = emptyMap(),
+                                qrScanExpectedTotal = 0,
+                                pendingQrInstruction = QrInstructionInfo(
+                                    title = decodedMulti.title,
+                                    instruction = decodedMulti.instruction,
+                                    sourceLabel = decodedMulti.sourceLabel
+                                )
+                            )
+                        }
+                        appendLog("Loaded script & instructions from $expectedTotal-part QR batch (${decodedMulti.title}).")
+                        showToast("All $expectedTotal QR parts loaded! Read instructions & tap Run.")
+                        return@launch
+                    }
+                }
+
+                // Otherwise feed sequentially until a script completes or partial parts are collected
+                for (rawText in decodedPayloads) {
+                    onQrRawPayloadScanned(rawText)
+                    if (_uiState.value.pendingQrInstruction != null) {
+                        return@launch
+                    }
+                }
+
+                if (failedCount > 0) {
+                    showToast("Read ${decodedPayloads.size}/${uris.size} QR image(s); $failedCount image(s) unreadable.")
+                }
+            } catch (err: Throwable) {
+                appendLog("Multi-QR image import error: ${err.message}")
+                showToast("QR image error: ${err.message}")
+            }
+        }
+    }
+
     private fun saveQrPackageIfEnabled(
         rawInstruction: String,
         canonicalJson: String,
