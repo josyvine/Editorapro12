@@ -120,6 +120,7 @@ fun StudioScreen(
     onOpenQrScanner: () -> Unit = {},
     onCloseQrScanner: () -> Unit = {},
     onQrScanned: (String) -> Unit = {},
+    onQrsScanned: (List<String>) -> Unit = { list -> list.forEach(onQrScanned) },
     onResetQrPendingParts: () -> Unit = {},
     onImportQrFromImage: (Uri) -> Unit = {},
     onImportQrsFromImages: (List<Uri>) -> Unit = { uris -> uris.forEach(onImportQrFromImage) },
@@ -255,7 +256,8 @@ fun StudioScreen(
             onDismiss = onCloseQrScanner,
             collectedPartIndices = state.qrScanCollectedParts.keys,
             expectedPartTotal = state.qrScanExpectedTotal,
-            onResetPendingParts = onResetQrPendingParts
+            onResetPendingParts = onResetQrPendingParts,
+            onQrsScanned = onQrsScanned
         )
     }
 
