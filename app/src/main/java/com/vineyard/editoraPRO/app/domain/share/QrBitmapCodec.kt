@@ -12,6 +12,7 @@ import android.net.Uri
 import android.text.TextPaint
 import android.text.TextUtils
 import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.barcode.BarcodeScanner
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -24,16 +25,25 @@ import com.google.zxing.MultiFormatWriter
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.multi.qrcode.QRCodeMultiReader
 import com.google.zxing.qrcode.QRCodeReader
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Generates crisp pixel-aligned QR Bitmaps (both thumbnails and branded shareable PNG cards)
  * and decodes QR images imported from the user's gallery using a dual ML Kit + ZXing pipeline.
  */
 object QrBitmapCodec {
+
+    private data class CropRegion(
+        val x: Int,
+        val y: Int,
+        val w: Int,
+        val h: Int
+    )
 
     fun generateQrThumbnailBitmap(payload: String, sizePx: Int = 360): Bitmap {
         return renderSharpQrMatrix(payload = payload, targetSizePx = sizePx.coerceIn(180, 1400))
@@ -217,6 +227,147 @@ object QrBitmapCodec {
         }
     }
 
+    /**
+     * Decodes one or multiple distinct QR codes from a single gallery image or paused video screenshot.
+     * Dynamically sweeps the full frame first (ML Kit multi-barcode + ZXing multi-barcode), then
+     * falls back to card-body cropping, proportional overlapping region sweeps, and crisp 2x upscale
+     * (for smaller screenshots) when nothing was found or an EPQR2 multi-part group is still incomplete.
+     */
+    fun decodeQrsFromUri(context: Context, uri: Uri): List<String> {
+        val bitmap = decodeSampledBitmap(context, uri, maxEdge = 2400) ?: return emptyList()
+        val options = BarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+        val scanner = BarcodeScanning.getClient(options)
+        val found = LinkedHashSet<String>()
+
+        try {
+            // Pass 1: Full image (ML Kit multi-barcode + ZXing multi-barcode)
+            found.addAll(decodeAllWithMlKit(scanner, bitmap))
+            if (isSearchComplete(found)) return found.toList()
+
+            found.addAll(decodeAllWithZxing(bitmap))
+            if (isSearchComplete(found)) return found.toList()
+
+            if (!shouldContinueDeepScan(found)) return found.toList()
+
+            // Pass 2: Share-card body crop (excludes dark header/footer bars on branded QR cards)
+            val croppedCardBody = cropQrCardBodyRegion(bitmap)
+            if (croppedCardBody != null) {
+                try {
+                    found.addAll(decodeAllWithMlKit(scanner, croppedCardBody))
+                    if (isSearchComplete(found)) return found.toList()
+
+                    found.addAll(decodeAllWithZxing(croppedCardBody))
+                    if (isSearchComplete(found)) return found.toList()
+                } finally {
+                    if (!croppedCardBody.isRecycled) croppedCardBody.recycle()
+                }
+            }
+
+            if (!shouldContinueDeepScan(found)) return found.toList()
+
+            // Pass 3: Proportional overlapping regions (quadrants + horizontal/vertical bands)
+            val regions = buildProportionalCropRegions(bitmap.width, bitmap.height)
+            for (region in regions) {
+                val crop = runCatching {
+                    Bitmap.createBitmap(bitmap, region.x, region.y, region.w, region.h)
+                }.getOrNull() ?: continue
+                try {
+                    found.addAll(decodeAllWithMlKit(scanner, crop))
+                    if (isSearchComplete(found)) return found.toList()
+
+                    found.addAll(decodeAllWithZxing(crop))
+                    if (isSearchComplete(found)) return found.toList()
+                } finally {
+                    if (!crop.isRecycled) crop.recycle()
+                }
+            }
+
+            // Pass 4: Crisp nearest-neighbor 2x upscale retry for low-resolution paused video screenshots
+            if (shouldContinueDeepScan(found) && max(bitmap.width, bitmap.height) in 120..1199) {
+                val upW = (bitmap.width * 2).coerceAtMost(2400)
+                val upH = (bitmap.height * 2).coerceAtMost(2400)
+                val upscaled = runCatching {
+                    Bitmap.createScaledBitmap(bitmap, upW, upH, false)
+                }.getOrNull()
+                if (upscaled != null && upscaled !== bitmap) {
+                    try {
+                        found.addAll(decodeAllWithMlKit(scanner, upscaled))
+                        if (isSearchComplete(found)) return found.toList()
+
+                        found.addAll(decodeAllWithZxing(upscaled))
+                    } finally {
+                        if (!upscaled.isRecycled) upscaled.recycle()
+                    }
+                }
+            }
+
+            return found.toList()
+        } finally {
+            runCatching { scanner.close() }
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+    }
+
+    private fun buildProportionalCropRegions(w: Int, h: Int): List<CropRegion> {
+        if (w < 160 || h < 160) return emptyList()
+        val raw = mutableListOf<CropRegion>()
+
+        fun addRegion(fx: Float, fy: Float, fw: Float, fh: Float) {
+            val x = (w * fx).roundToInt().coerceIn(0, w - 1)
+            val y = (h * fy).roundToInt().coerceIn(0, h - 1)
+            val cw = (w * fw).roundToInt().coerceIn(1, w - x)
+            val ch = (h * fh).roundToInt().coerceIn(1, h - y)
+            if (cw >= 80 && ch >= 80 && (cw < w || ch < h)) {
+                raw.add(CropRegion(x, y, cw, ch))
+            }
+        }
+
+        // 2x2 overlapping quadrants (60% x 60% each, covers corners and 2x2 layouts without splitting center QRs)
+        addRegion(0.00f, 0.00f, 0.60f, 0.60f)
+        addRegion(0.40f, 0.00f, 0.60f, 0.60f)
+        addRegion(0.00f, 0.40f, 0.60f, 0.60f)
+        addRegion(0.40f, 0.40f, 0.60f, 0.60f)
+
+        // 3 overlapping horizontal bands (full width x 46% height)
+        addRegion(0.00f, 0.00f, 1.00f, 0.46f)
+        addRegion(0.00f, 0.27f, 1.00f, 0.46f)
+        addRegion(0.00f, 0.54f, 1.00f, 0.46f)
+
+        // 3 overlapping vertical bands (46% width x full height)
+        addRegion(0.00f, 0.00f, 0.46f, 1.00f)
+        addRegion(0.27f, 0.00f, 0.46f, 1.00f)
+        addRegion(0.54f, 0.00f, 0.46f, 1.00f)
+
+        return raw.distinct()
+    }
+
+    private fun isSearchComplete(found: Set<String>): Boolean {
+        if (found.isEmpty()) return false
+        if (hasCompleteEpqr2Group(found)) return true
+        val hasAnyEpqr2 = found.any { QrScriptCodec.parsePartHeader(it) != null }
+        return !hasAnyEpqr2 && found.any { it.trimStart().startsWith("EPQR1:") }
+    }
+
+    private fun shouldContinueDeepScan(found: Set<String>): Boolean {
+        if (found.isEmpty()) return true
+        if (hasCompleteEpqr2Group(found)) return false
+        return found.any { QrScriptCodec.parsePartHeader(it) != null }
+    }
+
+    private fun hasCompleteEpqr2Group(found: Set<String>): Boolean {
+        val grouped = mutableMapOf<String, Pair<Int, MutableSet<Int>>>()
+        for (raw in found) {
+            val header = QrScriptCodec.parsePartHeader(raw) ?: continue
+            val key = "${header.groupId}:${header.total}"
+            val entry = grouped.getOrPut(key) { header.total to mutableSetOf() }
+            entry.second.add(header.index)
+            if (entry.second.size >= entry.first) return true
+        }
+        return false
+    }
+
     private fun cropQrCardBodyRegion(bitmap: Bitmap): Bitmap? {
         val w = bitmap.width
         val h = bitmap.height
@@ -246,6 +397,16 @@ object QrBitmapCodec {
         }
     }
 
+    private fun decodeAllWithMlKit(scanner: BarcodeScanner, bitmap: Bitmap): List<String> {
+        return try {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            val barcodes = Tasks.await(scanner.process(image))
+            barcodes.mapNotNull { it.rawValue?.takeIf { raw -> raw.isNotBlank() } }.distinct()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
     private fun decodeWithZxing(bitmap: Bitmap): String? {
         val w = bitmap.width
         val h = bitmap.height
@@ -267,6 +428,48 @@ object QrBitmapCodec {
         return runCatching {
             reader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), hints).text
         }.getOrNull()
+    }
+
+    private fun decodeAllWithZxing(bitmap: Bitmap): List<String> {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val source = RGBLuminanceSource(w, h, pixels)
+        val hints = mapOf(
+            DecodeHintType.TRY_HARDER to true,
+            DecodeHintType.CHARACTER_SET to "UTF-8"
+        )
+        val results = LinkedHashSet<String>()
+
+        val multiReader = QRCodeMultiReader()
+        runCatching {
+            multiReader.decodeMultiple(BinaryBitmap(HybridBinarizer(source)), hints)
+                ?.forEach { r -> r?.text?.takeIf { it.isNotBlank() }?.let { results.add(it) } }
+        }
+        multiReader.reset()
+        runCatching {
+            multiReader.decodeMultiple(BinaryBitmap(GlobalHistogramBinarizer(source)), hints)
+                ?.forEach { r -> r?.text?.takeIf { it.isNotBlank() }?.let { results.add(it) } }
+        }
+
+        // Single-QR fallback in case a dense Version 40 QR fails multi-detector edge heuristics
+        if (results.isEmpty()) {
+            val singleReader = QRCodeReader()
+            runCatching {
+                singleReader.decode(BinaryBitmap(HybridBinarizer(source)), hints)?.text
+                    ?.takeIf { it.isNotBlank() }?.let { results.add(it) }
+            }
+            if (results.isEmpty()) {
+                singleReader.reset()
+                runCatching {
+                    singleReader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), hints)?.text
+                        ?.takeIf { it.isNotBlank() }?.let { results.add(it) }
+                }
+            }
+        }
+
+        return results.toList()
     }
 
     private fun decodeSampledBitmap(context: Context, uri: Uri, maxEdge: Int): Bitmap? {
