@@ -124,6 +124,7 @@ fun Step2MediaPromptPane(
     onOpenQrGallery: () -> Unit = {},
     onOpenQrScanner: () -> Unit = {},
     onImportQrFromImage: (Uri) -> Unit = {},
+    onImportQrsFromImages: (List<Uri>) -> Unit = { uris -> uris.forEach(onImportQrFromImage) },
     onOpenClipTrimmer: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -816,6 +817,7 @@ fun Step2MediaPromptPane(
                 onOpenQrGallery = onOpenQrGallery,
                 onOpenQrScanner = onOpenQrScanner,
                 onImportQrFromImage = onImportQrFromImage,
+                onImportQrsFromImages = onImportQrsFromImages,
                 onBuildPromptPack = onBuildExternalPrompt,
                 onScriptChanged = onExternalScriptChanged,
                 onRunOffline = { onRunExternalScript(state.externalScriptInput) },
