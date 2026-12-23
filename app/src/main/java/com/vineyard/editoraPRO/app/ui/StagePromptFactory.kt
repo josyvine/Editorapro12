@@ -228,12 +228,14 @@ object StagePromptFactory {
             "",
             GeminiPrompts.RUNTIME_DOC_STRING,
             "",
-            GeminiPrompts.ENGINE_SELECTION_RULES
+            GeminiPrompts.ENGINE_SELECTION_RULES,
+            "",
+            GeminiPrompts.QR_VIDEO_RENDERING_RULES
         ) + qrDirectiveLines + listOf(
             "",
             "CRITICAL VISUAL & 1:1 CRAFT RULES:",
             "1. PROMPT & REAL-VIDEO OVERRIDE RULE: Verify the attached Reference Video directly and follow its real cuts/effects 1:1, EXCEPT anywhere the User Prompt adds, modifies, or overrides visuals (e.g. 'keep his premises as original', 'original aspect ratio', 'no 3x3 grid', 'no white borders', 'add an animated piano', 'resize photos to fit tile grid', 'remove unwanted clips'). You MUST draw/animate ALL user-requested visual elements on the canvas in `renderFrame()` — NEVER omit them and NEVER replace a visual request with audio-only SFX!",
-            "2. NO STRETCHED/SQUASHED PANELS (MANDATORY): NEVER use raw stretched `ctx.drawImage(frame, 0, 0, frame.width, frame.height, x, y, w, h)` on split/collage panels! ALWAYS draw EVERY panel and fullscreen image/video using `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` so faces and subjects are NEVER squashed!",
+            "2. NO STRETCHED/SQUASHED PANELS (MANDATORY): NEVER use raw stretched `ctx.drawImage(frame, 0, 0, frame.width, frame.height, x, y, w, h)` on split/collage panels! ALWAYS draw EVERY panel and fullscreen image/video using `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` so faces and subjects are NEVER squashed! (Exception: for QR image clips, preserve full uncropped aspect ratio with `ctx.drawImage` per the scannable QR rules above.)",
             "3. REAL SHADERS FOR MOTION BLUR, SLIT SMEARS, BLOOM & GRADING: Use `runtime.runShader(key, width, height, fragmentGlsl, { u_tex: srcCanvas }, { ... })` for directional/vertical/zoom motion blur, slit reveal smears, highlights/bloom, and cinematic color grading! PREMULTIPLIED ALPHA GLSL: On transparent shader outputs (`gl_FragColor = vec4(rgb, a)`), RGB MUST NEVER exceed Alpha (`rgb <= vec3(a)`). Always ensure `vec3 outRgb = clamp(rgb, 0.0, 1.0) * a; gl_FragColor = vec4(outRgb, a);` so glow/erosion edges never glitch into teal-green!",
             "4. MULTI-STRAND LIGHT WISPS (6-10 ADDITIVE SPLINES): When creating glowing swirling white light-streak ribbons/wisps, draw 6-10 organic curving spline strands with `ctx.globalCompositeOperation = 'lighter'`, tapering widths/alphas, and soft white glow!",
             "5. BEAT-SYNCED CUTS & EXPONENTIAL EASE-OUT ZOOM SNAPS: Sync scene cuts and zoom pulses directly to `runtime.refInfo.beats` / `runtime.customAudioInfo.beats` / `sceneCuts` using crisp exponential ease-out snaps (`1 + amp * Math.exp(-decay * dtSinceBeat)`)!",
@@ -366,13 +368,15 @@ object StagePromptFactory {
             "",
             GeminiPrompts.RUNTIME_DOC_STRING,
             "",
-            GeminiPrompts.ENGINE_SELECTION_RULES
+            GeminiPrompts.ENGINE_SELECTION_RULES,
+            "",
+            GeminiPrompts.QR_VIDEO_RENDERING_RULES
         ) + qrDirectiveLines + listOf(
             "",
             "CAPABILITIES & QUALITY RULES (NOTHING HARDCODED — BUILD EVERYTHING DYNAMICALLY):",
             "1. ASPECT RATIO & DURATION: Choose `aspectWidth`, `aspectHeight`, and `totalDurationSec` in JSON based on the user's prompt & assets (e.g., if user uploaded a clip like ${firstAsset?.let { "${it.width}x${it.height}" } ?: "9:16"}, match its aspect ratio; if user asks for a cinematic anime landscape scene, use 16:9; for reels/shorts use 9:16; suggested duration ~${defaultDur}s unless prompt specifies otherwise). Inside `init(clips)`, scripts CAN call `runtime.setDuration(totalSec)` on the fly to match the exact Custom Audio duration (`runtime.customAudioInfo.duration`) or the sum of kept clip segments.${if (outputMode == OutputMode.IMAGE) " In Still Image Mode, set totalDurationSec: 1.0." else ""}",
             "2. FULL-FRAME VIDEO PREVIEW NOTE: Every video contact sheet attached shows 4 labeled timestamps of ONE full-screen video (NOT a 4-quadrant split video unless raw frames themselves contain visible split borders).",
-            "3. NO STRETCHED PANELS: Always draw images/videos inside panels with `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` — NEVER raw stretched `ctx.drawImage(...)`!",
+            "3. NO STRETCHED PANELS: Always draw images/videos inside panels with `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` — NEVER raw stretched `ctx.drawImage(...)`! (Exception: for QR image clips, preserve full uncropped aspect ratio with `ctx.drawImage` per the scannable QR rules above.)",
             "4. SHADERS & MULTI-STRAND EFFECTS: Use `runtime.runShader(...)` for blurs, bloom, glows, and color grading; use 6-10 layered additive (`lighter`) curves for light trails/wisps. PREMULTIPLIED ALPHA GLSL: On transparent shader outputs (`gl_FragColor = vec4(rgb, a)`), RGB MUST NEVER exceed Alpha (`rgb <= vec3(a)`). Always ensure `vec3 outRgb = clamp(rgb, 0.0, 1.0) * a; gl_FragColor = vec4(outRgb, a);` so glow/erosion edges never glitch into teal-green!",
             "5. COMPOSITING ISOLATION & PUTIMAGEDATA RULE (CRITICAL): If applying `globalCompositeOperation = 'source-in'` or `'destination-in'`, ALWAYS do it on an isolated offscreen canvas (`runtime.getCanvas(...)`), NEVER directly on main `ctx` after drawing a background! NEVER use `putImageData()` with `globalCompositeOperation = 'destination-in'` (Canvas2D `putImageData` ignores compositing modes and overwrites pixels); instead call `await runtime.segmentSam(...)` or `await runtime.segmentMediaPipe(...)` which already return a clean transparent RGBA cutout canvas!",
             "6. CUTOUTS, BACKGROUND REMOVAL & CUSTOM SLOT ROUTING (CRITICAL):",
