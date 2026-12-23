@@ -2825,17 +2825,156 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         showToast("QR loaded! Read instructions & tap Run.")
     }
 
+    fun onQrRawPayloadsScanned(rawPayloads: List<String>) {
+        val uniquePayloads = rawPayloads.filter { it.isNotBlank() }.distinct()
+        if (uniquePayloads.isEmpty()) return
+        if (uniquePayloads.size == 1) {
+            onQrRawPayloadScanned(uniquePayloads.first())
+            return
+        }
+        handleBatchQrPayloads(
+            rawPayloads = uniquePayloads,
+            sourceLabel = "camera frame",
+            fromCamera = true
+        )
+    }
+
+    private fun handleBatchQrPayloads(
+        rawPayloads: List<String>,
+        sourceLabel: String,
+        fromCamera: Boolean
+    ): Boolean {
+        val uniquePayloads = rawPayloads.filter { it.isNotBlank() }.distinct()
+        if (uniquePayloads.isEmpty()) return false
+        if (uniquePayloads.size == 1) {
+            onQrRawPayloadScanned(uniquePayloads.first())
+            return _uiState.value.pendingQrInstruction != null
+        }
+
+        val st = _uiState.value
+        val pendingKey = if (st.qrScanPendingGroupId != null && st.qrScanExpectedTotal > 0) {
+            "${st.qrScanPendingGroupId}:${st.qrScanExpectedTotal}"
+        } else {
+            null
+        }
+
+        val multiParts = uniquePayloads.mapNotNull { raw ->
+            QrScriptCodec.parsePartHeader(raw)?.let { it to raw }
+        }
+        var failedGroupPayloads: Set<String> = emptySet()
+
+        if (multiParts.isNotEmpty()) {
+            val grouped = multiParts
+                .groupBy { "${it.first.groupId}:${it.first.total}" }
+                .mapValues { (groupKey, entries) ->
+                    val expectedTotal = entries.first().first.total
+                    val merged = mutableMapOf<Int, String>()
+                    if (groupKey == pendingKey) {
+                        merged.putAll(st.qrScanCollectedParts)
+                    }
+                    entries.forEach { (header, raw) ->
+                        merged[header.index] = raw
+                    }
+                    Triple(entries.first().first.groupId, expectedTotal, merged)
+                }
+
+            val completeGroup = grouped.values.firstOrNull { (_, expectedTotal, merged) ->
+                merged.size >= expectedTotal
+            }
+            if (completeGroup != null) {
+                val (groupId, expectedTotal, byIndex) = completeGroup
+                val orderedParts = (1..expectedTotal).mapNotNull { byIndex[it] }
+                val decodedMulti = QrScriptCodec.decodePackageParts(orderedParts)
+                if (decodedMulti != null) {
+                    _uiState.update {
+                        it.copy(
+                            externalScriptInput = decodedMulti.scriptText,
+                            isQrScannerOpen = false,
+                            qrScanPendingGroupId = null,
+                            qrScanCollectedParts = emptyMap(),
+                            qrScanExpectedTotal = 0,
+                            pendingQrInstruction = QrInstructionInfo(
+                                title = decodedMulti.title,
+                                instruction = decodedMulti.instruction,
+                                sourceLabel = decodedMulti.sourceLabel
+                            )
+                        )
+                    }
+                    appendLog("Loaded script & instructions from $expectedTotal-part QR $sourceLabel (${decodedMulti.title}).")
+                    showToast("All $expectedTotal QR parts loaded! Read instructions & tap Run.")
+                    return true
+                } else {
+                    failedGroupPayloads = byIndex.values.toSet()
+                    clearPendingQrScanParts()
+                    showToast("Could not reassemble multi-part QR script.")
+                    appendLog("Multi-QR reassembly failed for group=$groupId ($sourceLabel).")
+                }
+            } else {
+                val bestEntry = grouped[pendingKey]
+                    ?: grouped.values.maxByOrNull { it.third.size }
+                if (bestEntry != null) {
+                    val (groupId, expectedTotal, merged) = bestEntry
+                    val isSamePendingGroup = (st.qrScanPendingGroupId == groupId && st.qrScanExpectedTotal == expectedTotal)
+                    val previousCount = if (isSamePendingGroup) st.qrScanCollectedParts.size else 0
+                    val addedNewPart = !isSamePendingGroup || merged.size > previousCount
+                    if (addedNewPart) {
+                        _uiState.update {
+                            it.copy(
+                                qrScanPendingGroupId = groupId,
+                                qrScanCollectedParts = merged.toMap(),
+                                qrScanExpectedTotal = expectedTotal
+                            )
+                        }
+                        val foundLabels = merged.keys.sorted().joinToString(",")
+                        showToast("Scanned QR Part(s) $foundLabels/$expectedTotal (${merged.size}/$expectedTotal collected). Scan remaining part(s).")
+                        appendLog("Multi-QR progress ($sourceLabel): group=$groupId, parts=[$foundLabels]/$expectedTotal (${merged.size}/$expectedTotal).")
+                    }
+                    return false
+                }
+            }
+        }
+
+        val remainingPayloads = if (failedGroupPayloads.isEmpty()) {
+            uniquePayloads
+        } else {
+            uniquePayloads.filter { it !in failedGroupPayloads }
+        }
+        if (remainingPayloads.isEmpty()) return false
+
+        var anyLoaded = false
+        for (rawText in remainingPayloads) {
+            onQrRawPayloadScanned(rawText)
+            if (_uiState.value.pendingQrInstruction != null) {
+                anyLoaded = true
+                break
+            }
+            if (fromCamera && _uiState.value.qrScanExpectedTotal > 0) {
+                break
+            }
+        }
+        return anyLoaded
+    }
+
     fun importQrCodeFromImage(uri: Uri) {
         viewModelScope.launch {
             try {
-                val rawText = withContext(Dispatchers.IO) {
-                    QrBitmapCodec.decodeQrFromUri(app, uri)
+                val decodedPayloads = withContext(Dispatchers.IO) {
+                    QrBitmapCodec.decodeQrsFromUri(app, uri)
                 }
-                if (rawText.isNullOrBlank()) {
+                if (decodedPayloads.isEmpty()) {
                     showToast("No readable QR code found in the selected image.")
                     return@launch
                 }
-                onQrRawPayloadScanned(rawText)
+                if (decodedPayloads.size == 1) {
+                    onQrRawPayloadScanned(decodedPayloads.first())
+                } else {
+                    appendLog("Decoded ${decodedPayloads.size} QR code(s) from selected image.")
+                    handleBatchQrPayloads(
+                        rawPayloads = decodedPayloads,
+                        sourceLabel = "image",
+                        fromCamera = false
+                    )
+                }
             } catch (err: Throwable) {
                 appendLog("QR image import error: ${err.message}")
                 showToast("QR image error: ${err.message}")
@@ -2855,67 +2994,32 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 var failedCount = 0
                 withContext(Dispatchers.IO) {
                     for (uri in uris) {
-                        val rawText = runCatching { QrBitmapCodec.decodeQrFromUri(app, uri) }.getOrNull()
-                        if (rawText.isNullOrBlank()) {
+                        val found = runCatching { QrBitmapCodec.decodeQrsFromUri(app, uri) }.getOrDefault(emptyList())
+                        if (found.isEmpty()) {
                             failedCount++
                         } else {
-                            decodedPayloads.add(rawText)
+                            decodedPayloads.addAll(found)
                         }
                     }
                 }
-                if (decodedPayloads.isEmpty()) {
+                val uniquePayloads = decodedPayloads.filter { it.isNotBlank() }.distinct()
+                if (uniquePayloads.isEmpty()) {
                     showToast("No readable QR code found in the selected images.")
                     return@launch
                 }
 
-                // If the selected batch forms a complete multi-part EPQR2 group, reassemble immediately
-                val multiParts = decodedPayloads.mapNotNull { raw ->
-                    QrScriptCodec.parsePartHeader(raw)?.let { it to raw }
-                }
-                val completeGroup = multiParts
-                    .groupBy { "${it.first.groupId}:${it.first.total}" }
-                    .values
-                    .firstOrNull { group ->
-                        val expectedTotal = group.first().first.total
-                        group.map { it.first.index }.toSet().size >= expectedTotal
-                    }
+                val readableImages = uris.size - failedCount
+                appendLog("Decoded ${uniquePayloads.size} unique QR code(s) from $readableImages/${uris.size} selected image(s).")
 
-                if (completeGroup != null) {
-                    val expectedTotal = completeGroup.first().first.total
-                    val byIndex = completeGroup.associate { it.first.index to it.second }
-                    val orderedParts = (1..expectedTotal).mapNotNull { byIndex[it] }
-                    val decodedMulti = QrScriptCodec.decodePackageParts(orderedParts)
-                    if (decodedMulti != null) {
-                        _uiState.update {
-                            it.copy(
-                                externalScriptInput = decodedMulti.scriptText,
-                                isQrScannerOpen = false,
-                                qrScanPendingGroupId = null,
-                                qrScanCollectedParts = emptyMap(),
-                                qrScanExpectedTotal = 0,
-                                pendingQrInstruction = QrInstructionInfo(
-                                    title = decodedMulti.title,
-                                    instruction = decodedMulti.instruction,
-                                    sourceLabel = decodedMulti.sourceLabel
-                                )
-                            )
-                        }
-                        appendLog("Loaded script & instructions from $expectedTotal-part QR batch (${decodedMulti.title}).")
-                        showToast("All $expectedTotal QR parts loaded! Read instructions & tap Run.")
-                        return@launch
-                    }
-                }
-
-                // Otherwise feed sequentially until a script completes or partial parts are collected
-                for (rawText in decodedPayloads) {
-                    onQrRawPayloadScanned(rawText)
-                    if (_uiState.value.pendingQrInstruction != null) {
-                        return@launch
-                    }
-                }
+                val loaded = handleBatchQrPayloads(
+                    rawPayloads = uniquePayloads,
+                    sourceLabel = "batch",
+                    fromCamera = false
+                )
+                if (loaded) return@launch
 
                 if (failedCount > 0) {
-                    showToast("Read ${decodedPayloads.size}/${uris.size} QR image(s); $failedCount image(s) unreadable.")
+                    showToast("Read ${uniquePayloads.size} QR code(s) from $readableImages/${uris.size} image(s); $failedCount image(s) unreadable.")
                 }
             } catch (err: Throwable) {
                 appendLog("Multi-QR image import error: ${err.message}")
