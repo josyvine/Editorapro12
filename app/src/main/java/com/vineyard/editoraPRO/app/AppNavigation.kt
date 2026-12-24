@@ -77,7 +77,8 @@ fun AppNavigation(
         state.isQrScannerOpen ||
         state.pendingQrInstruction != null ||
         state.clipTrimmer.isOpen ||
-        state.clipTrimmer.isExportSheetOpen
+        state.clipTrimmer.isExportSheetOpen ||
+        state.ttsVoicePendingDelete != null
 
     BackHandler(enabled = isBackInterceptorEnabled) {
         viewModel.handleBackPress()
@@ -262,7 +263,15 @@ fun AppNavigation(
                                 onUpdateTrimmerExportOptions = viewModel::updateTrimmerExportOptions,
                                 onStartStandaloneTrimExport = viewModel::startStandaloneTrimExport,
                                 onCancelStandaloneTrimExport = viewModel::cancelStandaloneTrimExport,
-                                onSaveTrimmedClipToGallery = viewModel::saveTrimmedClipToGallery
+                                onSaveTrimmedClipToGallery = viewModel::saveTrimmedClipToGallery,
+                                onToggleTtsPromptOptionsExpanded = viewModel::toggleTtsPromptOptionsExpanded,
+                                onSelectDefaultTtsVoice = viewModel::selectDefaultTtsVoice,
+                                onUpdateDefaultTtsStyle = viewModel::updateDefaultTtsStyle,
+                                onInsertTtsExpressionTag = viewModel::insertTtsExpressionTag,
+                                onOpenTtsSettings = {
+                                    viewModel.setSettingsModelsSubPage(1)
+                                    viewModel.setActiveTab(MainTab.SETTINGS)
+                                }
                             )
                             MainTab.AI_LOGIC -> AiLogicScreen(
                                 state = state,
@@ -300,7 +309,25 @@ fun AppNavigation(
                                 onNavigateSettingsPrevious = viewModel::navigateSettingsPrevious,
                                 onToggleApiKeysExpanded = viewModel::toggleApiKeysExpanded,
                                 onUpdateCustomSlotProfile = viewModel::updateCustomSlotProfile,
-                                onTestCustomModel = viewModel::testCustomModel
+                                onTestCustomModel = viewModel::testCustomModel,
+                                onSelectTtsModel = viewModel::selectTtsModel,
+                                onSelectDefaultTtsVoice = viewModel::selectDefaultTtsVoice,
+                                onUpdateDefaultTtsStyle = viewModel::updateDefaultTtsStyle,
+                                onInsertTtsExpressionTag = viewModel::insertTtsExpressionTag,
+                                onSelectTtsLanguage = viewModel::selectTtsLanguage,
+                                onSelectTtsEncoding = viewModel::selectTtsEncoding,
+                                onUpdateTtsTemperature = viewModel::updateTtsTemperature,
+                                onToggleSendTtsTemperature = viewModel::toggleSendTtsTemperature,
+                                onToggleTtsVoicesExpanded = viewModel::toggleTtsVoicesExpanded,
+                                onToggleTtsConfigExpanded = viewModel::toggleTtsConfigExpanded,
+                                onUpdateTtsVoiceSearchQuery = viewModel::updateTtsVoiceSearchQuery,
+                                onSelectTtsVoiceTypeFilter = viewModel::selectTtsVoiceTypeFilter,
+                                onFetchLiveTtsVoices = { viewModel.fetchLiveTtsVoices(silent = false) },
+                                onPreviewTtsVoice = viewModel::previewTtsVoice,
+                                onStopTtsVoicePreview = viewModel::stopTtsVoicePreview,
+                                onRequestDeleteTtsVoice = viewModel::requestDeleteTtsVoice,
+                                onDismissDeleteTtsVoice = viewModel::dismissDeleteTtsVoice,
+                                onConfirmDeleteTtsVoice = viewModel::confirmDeleteTtsVoice
                             )
                             MainTab.HELP -> HelpScreen(
                                 isSendingContact = state.isSendingContact,
