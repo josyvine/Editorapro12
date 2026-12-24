@@ -10,9 +10,11 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
+import android.media.AudioAttributes
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -53,10 +55,17 @@ import com.vineyard.editoraPRO.app.data.model.TrimExportOptions
 import com.vineyard.editoraPRO.app.data.model.TrimResolutionPreset
 import com.vineyard.editoraPRO.app.data.model.TrimSegment
 import com.vineyard.editoraPRO.app.data.model.TrimTimelineThumbnail
+import com.vineyard.editoraPRO.app.data.model.TtsCatalog
+import com.vineyard.editoraPRO.app.data.model.TtsVoice
 import com.vineyard.editoraPRO.app.data.model.UsageStage
+import com.vineyard.editoraPRO.app.data.model.VoiceType
+import com.vineyard.editoraPRO.app.data.model.VoiceTypeFilter
+import com.vineyard.editoraPRO.app.data.remote.GeminiTtsService
 import com.vineyard.editoraPRO.app.data.remote.ModelPricingCatalog
 import com.vineyard.editoraPRO.app.domain.engine.ExternalStudioScriptHelper
 import com.vineyard.editoraPRO.app.domain.engine.ScriptAudioOrigin
+import com.vineyard.editoraPRO.app.domain.engine.TtsRequest
+import com.vineyard.editoraPRO.app.domain.engine.TtsRuntimeConfig
 import com.vineyard.editoraPRO.app.domain.export.BackgroundOptimizationHelper
 import com.vineyard.editoraPRO.app.domain.export.BackgroundTaskKind
 import com.vineyard.editoraPRO.app.domain.export.PreviewProxyRenderer
@@ -67,6 +76,7 @@ import com.vineyard.editoraPRO.app.domain.media.FrameExtractor
 import com.vineyard.editoraPRO.app.domain.media.FramePixelStats
 import com.vineyard.editoraPRO.app.domain.media.InspectionSheetBuilder
 import com.vineyard.editoraPRO.app.domain.media.TimelineThumbnailExtractor
+import com.vineyard.editoraPRO.app.domain.media.TtsAudioDecoder
 import com.vineyard.editoraPRO.app.domain.share.QrBitmapCodec
 import com.vineyard.editoraPRO.app.domain.share.QrEncodeResult
 import com.vineyard.editoraPRO.app.domain.share.QrScriptCodec
@@ -100,6 +110,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipInputStream
@@ -127,6 +138,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val previewProxyRenderer = PreviewProxyRenderer(app, services.videoExporter)
     private val clipTrimmerExporter = StandaloneClipTrimmerExporter(app) { msg -> appendLog(msg) }
     private val audioPlayer = AudioPreviewPlayer()
+    private val ttsService = GeminiTtsService()
+    private val ttsMemoryCache = ConcurrentHashMap<String, PcmAudioBuffer>()
     private val drawMutex = Mutex()
     private val contactClient by lazy { OkHttpClient() }
 
@@ -153,9 +166,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var trimExportJob: Job? = null
     private var trimThumbnailCache: List<TrimTimelineThumbnail> = emptyList()
     private var bakedPinIds: List<String> = emptyList()
+    private var ttsPreviewPlayer: MediaPlayer? = null
+    private var ttsPreviewTempFile: File? = null
 
     init {
         services.quickJsRunner.setDecodeMaxEdge(_uiState.value.maxCanvasEdge)
+        services.quickJsRunner.setTtsSynthesisHandler { req -> synthesizeTtsForRuntime(req) }
+        syncTtsRuntimeConfig()
         syncCustomModelsToSegmenter()
         observeRewardedAdState()
     }
@@ -176,6 +193,36 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private fun createInitialState(): AppState {
         val provider = prefs.getProviderMode()
         val keys = prefs.getApiKeys(provider)
+        val rawModels = prefs.getModels(provider)
+        val savedSelectedModel = prefs.getSelectedModel(provider)
+        val savedTtsModels = prefs.getTtsModels()
+        val (initialModels, initialTtsModels) = if (
+            provider == ProviderMode.AI_STUDIO &&
+            savedTtsModels.isEmpty() &&
+            rawModels.isNotEmpty()
+        ) {
+            val (std, tts) = geminiClient.segregateModels(rawModels)
+            std to (if (tts.isNotEmpty()) tts else TtsCatalog.DEFAULT_MODELS)
+        } else {
+            rawModels to (if (savedTtsModels.isNotEmpty()) savedTtsModels else TtsCatalog.DEFAULT_MODELS)
+        }
+        val initialSelectedModel = if (
+            provider == ProviderMode.AI_STUDIO &&
+            geminiClient.isTtsModelName(savedSelectedModel) &&
+            initialModels.isNotEmpty()
+        ) {
+            initialModels.first().name
+        } else {
+            savedSelectedModel
+        }
+        val savedTtsVoices = prefs.getTtsVoices()
+        val initialTtsVoices = if (savedTtsVoices.isNotEmpty()) {
+            mergeAndSortTtsVoices(savedTtsVoices)
+        } else {
+            TtsCatalog.defaultVoicesSorted()
+        }
+        val hasAiStudioKey = prefs.getApiKeys(ProviderMode.AI_STUDIO).any { !it.isDisabled }
+
         val recoveredCrash = crashManager.loadOrRecoverCrashReport()
         val lastSnapshot = crashManager.getLatestSnapshot()
         val customPhotoInfo = resolveSavedCustomModelInfo(CustomVisionModelType.PHOTO_DETAIL)
@@ -190,8 +237,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             isApiKeysExpanded = prefs.isApiKeysExpanded(defaultWhenUnset = keys.isEmpty()),
             isOptionsPromptExpanded = prefs.isOptionsPromptExpanded(defaultWhenUnset = true),
             cycleIdx = prefs.getCycleIndex(provider),
-            models = prefs.getModels(provider),
-            selectedModel = prefs.getSelectedModel(provider),
+            models = initialModels,
+            selectedModel = initialSelectedModel,
             exportFps = prefs.getExportFps(),
             maxCanvasEdge = prefs.getMaxCanvasEdge(),
             autoVisualQa = (provider == ProviderMode.AI_STUDIO),
@@ -206,7 +253,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             isQrGenerationEnabled = qrEnabled,
             savedQrEntries = savedQrs,
             cleanExportCredits = cleanCredits,
-            isIgnoringBatteryOptimizations = BackgroundOptimizationHelper.isIgnoringBatteryOptimizations(app)
+            isIgnoringBatteryOptimizations = BackgroundOptimizationHelper.isIgnoringBatteryOptimizations(app),
+            ttsModels = initialTtsModels,
+            selectedTtsModel = prefs.getSelectedTtsModel().ifBlank { TtsCatalog.DEFAULT_TTS_MODEL },
+            ttsVoices = initialTtsVoices,
+            selectedDefaultTtsVoiceId = prefs.getDefaultTtsVoiceId().ifBlank { TtsCatalog.DEFAULT_VOICE_ID },
+            defaultTtsStyle = prefs.getDefaultTtsStyle(),
+            ttsLanguageCode = prefs.getTtsLanguageCode(),
+            ttsAudioEncoding = prefs.getTtsAudioEncoding().ifBlank { "LINEAR16" },
+            ttsTemperature = prefs.getTtsTemperature(),
+            ttsSendTemperature = prefs.getTtsSendTemperature(),
+            isTtsVoicesExpanded = prefs.isTtsVoicesExpanded(defaultWhenUnset = false),
+            isTtsConfigExpanded = prefs.isTtsConfigExpanded(defaultWhenUnset = false),
+            isTtsPromptOptionsExpanded = prefs.isTtsPromptOptionsExpanded(defaultWhenUnset = false),
+            hasAiStudioKey = hasAiStudioKey
         )
         return if (recoveredCrash != null) {
             base.copy(
@@ -399,6 +459,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun handleBackPress(): Boolean {
         val st = _uiState.value
+        if (st.ttsVoicePendingDelete != null) {
+            dismissDeleteTtsVoice()
+            return true
+        }
         if (st.clipTrimmer.isExportSheetOpen) {
             setTrimmerExportSheetOpen(false)
             return true
@@ -492,6 +556,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val models = prefs.getModels(mode)
         val selModel = prefs.getSelectedModel(mode)
         val qaDefault = (mode == ProviderMode.AI_STUDIO)
+        val hasAiStudioKey = prefs.getApiKeys(ProviderMode.AI_STUDIO).any { !it.isDisabled }
 
         _uiState.update {
             it.copy(
@@ -501,9 +566,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 cycleIdx = cycle,
                 models = models,
                 selectedModel = selModel,
-                autoVisualQa = qaDefault
+                autoVisualQa = qaDefault,
+                hasAiStudioKey = hasAiStudioKey
             )
         }
+        syncTtsRuntimeConfig()
         appendLog(
             "Switched API provider → ${if (mode == ProviderMode.AI_STUDIO) "AI Studio (v1beta)" else "Vertex AI (lunar-tag/global)"} " +
                 "(${keys.size} key(s), ${models.size} cached model(s), Visual QA default: ${if (qaDefault) "ON" else "OFF"})."
@@ -533,7 +600,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val updated = st.apiKeys + ApiKeyEntry(key = clean)
         prefs.saveApiKeys(st.apiProvider, updated)
-        _uiState.update { it.copy(apiKeys = updated) }
+        val hasAiStudioKey = prefs.getApiKeys(ProviderMode.AI_STUDIO).any { !it.isDisabled }
+        _uiState.update { it.copy(apiKeys = updated, hasAiStudioKey = hasAiStudioKey) }
+        syncTtsRuntimeConfig()
         appendLog("Added API key #${updated.size} for ${st.apiProvider.shortLabel}")
         showToast("API key added (${updated.size} total)")
     }
@@ -545,7 +614,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val nextCycle = if (updated.isEmpty()) 0 else st.cycleIdx % updated.size
         prefs.saveApiKeys(st.apiProvider, updated)
         prefs.saveCycleIndex(st.apiProvider, nextCycle)
-        _uiState.update { it.copy(apiKeys = updated, cycleIdx = nextCycle) }
+        val hasAiStudioKey = prefs.getApiKeys(ProviderMode.AI_STUDIO).any { !it.isDisabled }
+        _uiState.update { it.copy(apiKeys = updated, cycleIdx = nextCycle, hasAiStudioKey = hasAiStudioKey) }
+        syncTtsRuntimeConfig()
         showToast("API key removed")
     }
 
@@ -556,7 +627,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             this[index] = this[index].copy(disabledReason = null)
         }
         prefs.saveApiKeys(st.apiProvider, updated)
-        _uiState.update { it.copy(apiKeys = updated) }
+        val hasAiStudioKey = prefs.getApiKeys(ProviderMode.AI_STUDIO).any { !it.isDisabled }
+        _uiState.update { it.copy(apiKeys = updated, hasAiStudioKey = hasAiStudioKey) }
+        syncTtsRuntimeConfig()
         appendLog("Re-enabled API key #${index + 1} (${updated[index].masked()}).")
         showToast("API key #${index + 1} re-enabled")
     }
@@ -584,19 +657,57 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     geminiClient.fetchLiveModels(st.apiProvider, apiKey) { appendLog(it) }
                 }
 
-                val curSelected = _uiState.value.selectedModel
-                val resolvedSelected = if (fetched.any { it.name == curSelected }) {
-                    curSelected
+                if (st.apiProvider == ProviderMode.AI_STUDIO) {
+                    val (standardModels, segregatedTts) = geminiClient.segregateModels(fetched)
+                    val curSelected = _uiState.value.selectedModel
+                    val resolvedSelected = if (standardModels.any { it.name == curSelected }) {
+                        curSelected
+                    } else {
+                        standardModels.firstOrNull()?.name.orEmpty()
+                    }
+                    val nextTtsModels = if (segregatedTts.isNotEmpty()) {
+                        segregatedTts
+                    } else {
+                        _uiState.value.ttsModels.ifEmpty { TtsCatalog.DEFAULT_MODELS }
+                    }
+                    val curTts = _uiState.value.selectedTtsModel.removePrefix("models/")
+                    val resolvedTts = if (nextTtsModels.any { it.name.removePrefix("models/") == curTts }) {
+                        curTts
+                    } else {
+                        nextTtsModels.firstOrNull()?.name?.removePrefix("models/").orEmpty()
+                            .ifBlank { TtsCatalog.DEFAULT_TTS_MODEL }
+                    }
+                    prefs.saveModels(ProviderMode.AI_STUDIO, standardModels)
+                    prefs.saveSelectedModel(ProviderMode.AI_STUDIO, resolvedSelected)
+                    prefs.saveTtsModels(nextTtsModels)
+                    prefs.saveSelectedTtsModel(resolvedTts)
+                    _uiState.update {
+                        it.copy(
+                            models = standardModels,
+                            selectedModel = resolvedSelected,
+                            ttsModels = nextTtsModels,
+                            selectedTtsModel = resolvedTts,
+                            isFetchingModels = false
+                        )
+                    }
+                    syncTtsRuntimeConfig()
+                    appendLog("Fetched ${fetched.size} live models → ${standardModels.size} standard, ${segregatedTts.size} TTS. Active: $resolvedSelected | TTS: $resolvedTts")
+                    showToast("Loaded ${standardModels.size} live models & ${segregatedTts.size} TTS models!")
                 } else {
-                    fetched.firstOrNull()?.name.orEmpty()
+                    val curSelected = _uiState.value.selectedModel
+                    val resolvedSelected = if (fetched.any { it.name == curSelected }) {
+                        curSelected
+                    } else {
+                        fetched.firstOrNull()?.name.orEmpty()
+                    }
+                    prefs.saveModels(_uiState.value.apiProvider, fetched)
+                    prefs.saveSelectedModel(_uiState.value.apiProvider, resolvedSelected)
+                    _uiState.update {
+                        it.copy(models = fetched, selectedModel = resolvedSelected, isFetchingModels = false)
+                    }
+                    appendLog("Fetched ${fetched.size} live models. Active model: $resolvedSelected")
+                    showToast("Loaded ${fetched.size} live models!")
                 }
-                prefs.saveModels(_uiState.value.apiProvider, fetched)
-                prefs.saveSelectedModel(_uiState.value.apiProvider, resolvedSelected)
-                _uiState.update {
-                    it.copy(models = fetched, selectedModel = resolvedSelected, isFetchingModels = false)
-                }
-                appendLog("Fetched ${fetched.size} live models. Active model: $resolvedSelected")
-                showToast("Loaded ${fetched.size} live models!")
             } catch (err: Throwable) {
                 _uiState.update { it.copy(isFetchingModels = false) }
                 appendLog("Model fetch failed: ${err.message}")
@@ -629,6 +740,467 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         prefs.setMaxCanvasEdge(safe)
         services.quickJsRunner.setDecodeMaxEdge(safe)
         _uiState.update { it.copy(maxCanvasEdge = safe) }
+    }
+
+    // ---- Gemini Dedicated TTS Settings, Voices & Runtime Synthesis (AI Studio v1beta API Cycle) ----
+
+    private fun buildTtsRuntimeConfig(): TtsRuntimeConfig {
+        val st = _uiState.value
+        val hasKey = prefs.getApiKeys(ProviderMode.AI_STUDIO).any { !it.isDisabled }
+        val voiceId = st.selectedDefaultTtsVoiceId.ifBlank { TtsCatalog.DEFAULT_VOICE_ID }
+        return TtsRuntimeConfig(
+            available = hasKey,
+            defaultModel = st.selectedTtsModel.removePrefix("models/").ifBlank { TtsCatalog.DEFAULT_TTS_MODEL },
+            defaultVoiceId = voiceId,
+            defaultVoiceName = TtsCatalog.formatVoiceName(voiceId, st.ttsVoices),
+            defaultStyle = st.defaultTtsStyle.trim(),
+            languageCode = st.ttsLanguageCode.trim(),
+            encoding = st.ttsAudioEncoding.ifBlank { "LINEAR16" },
+            temperature = st.ttsTemperature,
+            sendTemperature = st.ttsSendTemperature,
+            availableVoices = st.ttsVoices
+        )
+    }
+
+    private fun syncTtsRuntimeConfig() {
+        services.quickJsRunner.setTtsRuntimeConfig(buildTtsRuntimeConfig())
+    }
+
+    private fun mergeAndSortTtsVoices(remoteVoices: List<TtsVoice>): List<TtsVoice> {
+        val merged = linkedMapOf<String, TtsVoice>()
+        for (voice in remoteVoices) {
+            merged[voice.id] = voice
+        }
+        for (fallback in TtsCatalog.FALLBACK_VOICES) {
+            if (!merged.containsKey(fallback.id)) {
+                merged[fallback.id] = fallback
+            }
+        }
+        return merged.values.sortedWith(
+            compareBy<TtsVoice> { if (it.type == VoiceType.CUSTOM) 0 else 1 }
+                .thenBy { it.name.lowercase(Locale.US) }
+        )
+    }
+
+    private suspend fun <T> runWithAiStudioKeyCycle(
+        onStatus: (String) -> Unit = {},
+        block: suspend (apiKey: String, keyIdx: Int) -> T
+    ): T {
+        val activePool = prefs.getApiKeys(ProviderMode.AI_STUDIO)
+        if (activePool.isEmpty()) {
+            throw IllegalStateException("Add an AI Studio (v1beta) API key in Settings → 1. Keys to use Gemini TTS.")
+        }
+        return geminiClient.runWithApiCycle(
+            provider = ProviderMode.AI_STUDIO,
+            getKeys = {
+                val keys = prefs.getApiKeys(ProviderMode.AI_STUDIO)
+                val cycle = prefs.getCycleIndex(ProviderMode.AI_STUDIO)
+                keys to cycle
+            },
+            updateKeys = { k, c ->
+                prefs.saveApiKeys(ProviderMode.AI_STUDIO, k)
+                prefs.saveCycleIndex(ProviderMode.AI_STUDIO, c)
+                val hasKey = k.any { !it.isDisabled }
+                _uiState.update { cur ->
+                    if (cur.apiProvider == ProviderMode.AI_STUDIO) {
+                        cur.copy(apiKeys = k, cycleIdx = c, hasAiStudioKey = hasKey)
+                    } else {
+                        cur.copy(hasAiStudioKey = hasKey)
+                    }
+                }
+            },
+            onStatus = onStatus,
+            onLog = { appendLog(it) },
+            block = block
+        )
+    }
+
+    fun selectTtsModel(modelId: String) {
+        val clean = modelId.trim().removePrefix("models/").ifBlank { TtsCatalog.DEFAULT_TTS_MODEL }
+        prefs.saveSelectedTtsModel(clean)
+        _uiState.update { it.copy(selectedTtsModel = clean) }
+        syncTtsRuntimeConfig()
+        appendLog("Selected TTS model: $clean")
+    }
+
+    fun selectDefaultTtsVoice(voiceId: String) {
+        val clean = voiceId.trim().ifBlank { TtsCatalog.DEFAULT_VOICE_ID }
+        prefs.saveDefaultTtsVoiceId(clean)
+        _uiState.update { it.copy(selectedDefaultTtsVoiceId = clean) }
+        syncTtsRuntimeConfig()
+        val label = TtsCatalog.formatVoiceName(clean, _uiState.value.ttsVoices)
+        appendLog("Default TTS voice set → $label ($clean)")
+        showToast("Default TTS voice: $label")
+    }
+
+    fun updateDefaultTtsStyle(style: String) {
+        prefs.saveDefaultTtsStyle(style)
+        _uiState.update { it.copy(defaultTtsStyle = style) }
+        syncTtsRuntimeConfig()
+    }
+
+    fun insertTtsExpressionTag(tag: String) {
+        val current = _uiState.value.defaultTtsStyle
+        val trimmedEnd = current.trimEnd()
+        val updated = if (trimmedEnd.isEmpty()) tag else "$trimmedEnd $tag"
+        updateDefaultTtsStyle(updated)
+    }
+
+    fun selectTtsLanguage(code: String) {
+        prefs.saveTtsLanguageCode(code)
+        _uiState.update { it.copy(ttsLanguageCode = code) }
+        syncTtsRuntimeConfig()
+    }
+
+    fun selectTtsEncoding(encodingId: String) {
+        val safe = encodingId.trim().ifBlank { "LINEAR16" }
+        prefs.saveTtsAudioEncoding(safe)
+        _uiState.update { it.copy(ttsAudioEncoding = safe) }
+        syncTtsRuntimeConfig()
+    }
+
+    fun updateTtsTemperature(temperature: Float) {
+        val rounded = (Math.round(temperature.coerceIn(0f, 2f) * 10.0) / 10.0).toFloat()
+        prefs.saveTtsTemperature(rounded)
+        _uiState.update { it.copy(ttsTemperature = rounded) }
+        syncTtsRuntimeConfig()
+    }
+
+    fun toggleSendTtsTemperature(enabled: Boolean) {
+        prefs.saveTtsSendTemperature(enabled)
+        _uiState.update { it.copy(ttsSendTemperature = enabled) }
+        syncTtsRuntimeConfig()
+    }
+
+    fun setTtsVoicesExpanded(expanded: Boolean) {
+        prefs.setTtsVoicesExpanded(expanded)
+        _uiState.update { it.copy(isTtsVoicesExpanded = expanded) }
+    }
+
+    fun toggleTtsVoicesExpanded() {
+        setTtsVoicesExpanded(!_uiState.value.isTtsVoicesExpanded)
+    }
+
+    fun setTtsConfigExpanded(expanded: Boolean) {
+        prefs.setTtsConfigExpanded(expanded)
+        _uiState.update { it.copy(isTtsConfigExpanded = expanded) }
+    }
+
+    fun toggleTtsConfigExpanded() {
+        setTtsConfigExpanded(!_uiState.value.isTtsConfigExpanded)
+    }
+
+    fun setTtsPromptOptionsExpanded(expanded: Boolean) {
+        prefs.setTtsPromptOptionsExpanded(expanded)
+        _uiState.update { it.copy(isTtsPromptOptionsExpanded = expanded) }
+    }
+
+    fun toggleTtsPromptOptionsExpanded() {
+        setTtsPromptOptionsExpanded(!_uiState.value.isTtsPromptOptionsExpanded)
+    }
+
+    fun updateTtsVoiceSearchQuery(query: String) {
+        _uiState.update { it.copy(ttsVoiceSearchQuery = query) }
+    }
+
+    fun selectTtsVoiceTypeFilter(filter: VoiceTypeFilter) {
+        _uiState.update { it.copy(ttsVoiceTypeFilter = filter) }
+    }
+
+    fun fetchLiveTtsVoices(silent: Boolean = false) {
+        if (_uiState.value.isFetchingTtsVoices) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isFetchingTtsVoices = true, ttsStatusMessage = "Syncing live voices...") }
+            try {
+                val remoteVoices = runWithAiStudioKeyCycle { apiKey, _ ->
+                    ttsService.fetchLiveVoices(apiKey)
+                }
+                val merged = mergeAndSortTtsVoices(remoteVoices)
+                prefs.saveTtsVoices(remoteVoices)
+                _uiState.update {
+                    it.copy(
+                        ttsVoices = merged,
+                        isFetchingTtsVoices = false,
+                        ttsStatusMessage = "Synced ${remoteVoices.size} live voices (${merged.size} total)"
+                    )
+                }
+                syncTtsRuntimeConfig()
+                appendLog("Synced ${remoteVoices.size} live TTS voices (${merged.size} total with fallbacks).")
+                if (!silent) {
+                    showToast("Synced ${remoteVoices.size} live voices")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                val msg = err.message ?: "Failed to sync voices"
+                _uiState.update {
+                    it.copy(
+                        isFetchingTtsVoices = false,
+                        ttsStatusMessage = "Voice sync failed: $msg"
+                    )
+                }
+                appendLog("TTS voice sync error: $msg")
+                if (!silent) {
+                    showToast("Voice sync failed: $msg")
+                }
+            }
+        }
+    }
+
+    fun previewTtsVoice(voice: TtsVoice) {
+        val currentPreviewId = _uiState.value.previewingVoiceId
+        if (currentPreviewId == voice.id) {
+            stopTtsVoicePreview()
+            return
+        }
+        stopTtsVoicePreview()
+        if (_uiState.value.isPlaying) {
+            stopPlayback()
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(previewingVoiceId = voice.id, ttsStatusMessage = null) }
+            try {
+                val modelId = _uiState.value.selectedTtsModel.removePrefix("models/")
+                    .ifBlank { TtsCatalog.DEFAULT_TTS_MODEL }
+                val payload = ttsService.buildPreviewPayload(voice.id, voice.name, modelId)
+                val speechRes = runWithAiStudioKeyCycle { apiKey, _ ->
+                    ttsService.generateSpeech(apiKey, modelId, payload.toString())
+                }
+                speechRes.usage?.let { recordTtsTokenUsage(modelId, it, isPartialFailure = false) }
+
+                if (_uiState.value.previewingVoiceId != voice.id) return@launch
+
+                val wavBytes = withContext(Dispatchers.Default) {
+                    TtsAudioDecoder.base64ToPlayableWavBytes(speechRes.base64Data, speechRes.mimeType)
+                }
+                val tempFile = withContext(Dispatchers.IO) {
+                    TtsAudioDecoder.writeTempWavFile(app.cacheDir, wavBytes, prefix = "tts_preview")
+                }
+                if (_uiState.value.previewingVoiceId != voice.id) {
+                    runCatching { tempFile.delete() }
+                    return@launch
+                }
+
+                ttsPreviewTempFile?.let { runCatching { it.delete() } }
+                ttsPreviewTempFile = tempFile
+                val player = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .build()
+                    )
+                    setDataSource(tempFile.absolutePath)
+                    setOnCompletionListener {
+                        if (_uiState.value.previewingVoiceId == voice.id) {
+                            stopTtsVoicePreview()
+                        }
+                    }
+                    setOnErrorListener { _, _, _ ->
+                        stopTtsVoicePreview()
+                        true
+                    }
+                    prepare()
+                    start()
+                }
+                ttsPreviewPlayer = player
+            } catch (ce: CancellationException) {
+                if (_uiState.value.previewingVoiceId == voice.id) {
+                    stopTtsVoicePreview()
+                }
+                throw ce
+            } catch (err: Throwable) {
+                val msg = err.message ?: "Preview failed"
+                if (_uiState.value.previewingVoiceId == voice.id) {
+                    stopTtsVoicePreview()
+                }
+                _uiState.update { it.copy(ttsStatusMessage = "Preview error: $msg") }
+                appendLog("TTS voice preview error (${voice.name}): $msg")
+                showToast("Preview failed: $msg")
+            }
+        }
+    }
+
+    fun stopTtsVoicePreview() {
+        runCatching {
+            ttsPreviewPlayer?.stop()
+        }
+        runCatching {
+            ttsPreviewPlayer?.release()
+        }
+        ttsPreviewPlayer = null
+        ttsPreviewTempFile?.let { runCatching { it.delete() } }
+        ttsPreviewTempFile = null
+        _uiState.update { it.copy(previewingVoiceId = null) }
+    }
+
+    fun requestDeleteTtsVoice(voice: TtsVoice) {
+        if (voice.type != VoiceType.CUSTOM || !voice.id.startsWith("voice_")) return
+        _uiState.update { it.copy(ttsVoicePendingDelete = voice) }
+    }
+
+    fun dismissDeleteTtsVoice() {
+        _uiState.update { it.copy(ttsVoicePendingDelete = null) }
+    }
+
+    fun confirmDeleteTtsVoice() {
+        val target = _uiState.value.ttsVoicePendingDelete ?: return
+        _uiState.update { it.copy(ttsVoicePendingDelete = null) }
+        viewModelScope.launch {
+            try {
+                runWithAiStudioKeyCycle { apiKey, _ ->
+                    ttsService.deleteCustomVoice(apiKey, target.id)
+                }
+                val remaining = _uiState.value.ttsVoices.filterNot { it.id == target.id }
+                val nextDefault = if (_uiState.value.selectedDefaultTtsVoiceId == target.id) {
+                    TtsCatalog.DEFAULT_VOICE_ID
+                } else {
+                    _uiState.value.selectedDefaultTtsVoiceId
+                }
+                prefs.saveTtsVoices(remaining.filterNot { f ->
+                    f.type == VoiceType.PREBUILT && TtsCatalog.FALLBACK_VOICES.any { it.id == f.id && it.description == f.description }
+                })
+                prefs.saveDefaultTtsVoiceId(nextDefault)
+                _uiState.update {
+                    it.copy(
+                        ttsVoices = remaining,
+                        selectedDefaultTtsVoiceId = nextDefault,
+                        ttsStatusMessage = "Deleted voice '${target.name}'"
+                    )
+                }
+                syncTtsRuntimeConfig()
+                appendLog("Deleted custom TTS voice: ${target.name} (${target.id})")
+                showToast("Deleted voice '${target.name}'")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                val msg = err.message ?: "Delete failed"
+                _uiState.update { it.copy(ttsStatusMessage = "Delete failed: $msg") }
+                appendLog("Custom TTS voice delete error (${target.id}): $msg")
+                showToast("Delete failed: $msg")
+            }
+        }
+    }
+
+    private suspend fun synthesizeTtsForRuntime(request: TtsRequest): Pair<String, PcmAudioBuffer> {
+        val st = _uiState.value
+        val modelId = request.model.trim().removePrefix("models/")
+            .ifBlank { st.selectedTtsModel.trim().removePrefix("models/").ifBlank { TtsCatalog.DEFAULT_TTS_MODEL } }
+        val defaultVoice = request.voice.trim()
+            .ifBlank { st.selectedDefaultTtsVoiceId.trim().ifBlank { TtsCatalog.DEFAULT_VOICE_ID } }
+        val defaultStyle = request.style.trim()
+            .ifBlank { st.defaultTtsStyle.trim() }
+        val language = request.language.trim()
+            .ifBlank { st.ttsLanguageCode.trim() }
+        val encoding = request.encoding.trim()
+            .ifBlank { st.ttsAudioEncoding.trim().ifBlank { "LINEAR16" } }
+        val temperature = request.temperature?.coerceIn(0f, 2f) ?: st.ttsTemperature
+        val sendTemperature = request.sendTemperature ?: st.ttsSendTemperature
+
+        val cacheKey = TtsAudioDecoder.buildCacheKey(
+            modelId = modelId,
+            request = request,
+            resolvedVoiceId = defaultVoice,
+            resolvedStyle = defaultStyle,
+            resolvedLanguage = language,
+            resolvedEncoding = encoding,
+            resolvedTemperature = temperature,
+            resolvedSendTemp = sendTemperature
+        )
+
+        ttsMemoryCache[cacheKey]?.let { hit ->
+            return cacheKey to hit
+        }
+
+        val diskHit = withContext(Dispatchers.IO) {
+            TtsAudioDecoder.readCachedPcm(app.cacheDir, cacheKey)
+        }
+        if (diskHit != null) {
+            ttsMemoryCache[cacheKey] = diskHit
+            appendLog("TTS cache hit (disk): key=${cacheKey.take(8)} (${"%.2f".format(diskHit.durationSec)}s)")
+            return cacheKey to diskHit
+        }
+
+        val payload = ttsService.buildTtsPayload(
+            request = request,
+            resolvedModel = modelId,
+            defaultVoiceId = defaultVoice,
+            defaultStyle = defaultStyle,
+            defaultLanguage = language,
+            defaultEncoding = encoding,
+            defaultTemperature = temperature,
+            defaultSendTemperature = sendTemperature,
+            availableVoices = st.ttsVoices
+        )
+
+        appendLog("Synthesizing TTS via $modelId (voice=$defaultVoice, lang=${language.ifBlank { "auto" }}, enc=$encoding)...")
+        val speechRes = runWithAiStudioKeyCycle { apiKey, _ ->
+            ttsService.generateSpeech(apiKey, modelId, payload.toString())
+        }
+        speechRes.usage?.let { recordTtsTokenUsage(modelId, it, isPartialFailure = false) }
+
+        val wavBytes = withContext(Dispatchers.Default) {
+            TtsAudioDecoder.base64ToPlayableWavBytes(speechRes.base64Data, speechRes.mimeType)
+        }
+        withContext(Dispatchers.IO) {
+            TtsAudioDecoder.writeCachedWav(app.cacheDir, cacheKey, wavBytes)
+        }
+        val pcmBuffer = withContext(Dispatchers.Default) {
+            TtsAudioDecoder.wavBytesToPcmAudioBuffer(wavBytes)
+        }
+        ttsMemoryCache[cacheKey] = pcmBuffer
+        appendLog("TTS ready (${"%.2f".format(pcmBuffer.durationSec)}s, ${pcmBuffer.sampleRate}Hz, key=${cacheKey.take(8)})")
+        return cacheKey to pcmBuffer
+    }
+
+    private fun recordTtsTokenUsage(
+        modelId: String,
+        usage: TokenUsageSnapshot,
+        isPartialFailure: Boolean = false
+    ) {
+        if (!usage.hasData) return
+        val st = _uiState.value
+        val normModel = ModelPricingCatalog.normalizeModelId(modelId.ifBlank { TtsCatalog.DEFAULT_TTS_MODEL })
+        val calc = ModelPricingCatalog.calculateCost(
+            modelName = normModel,
+            usage = usage,
+            customOverrides = st.customPricingOverrides,
+            estimateCost = st.estimateCostInFreeTier
+        )
+        val rec = SectionUsageRecord(
+            id = UUID.randomUUID().toString(),
+            stage = UsageStage.TTS_GENERATION,
+            modelName = normModel,
+            providerLabel = "AI Studio",
+            promptTokens = usage.promptTokens,
+            candidatesTokens = usage.candidatesTokens,
+            thoughtsTokens = usage.thoughtsTokens,
+            cachedTokens = usage.cachedTokens,
+            totalTokens = usage.effectiveTotalTokens,
+            inputCostUsd = calc.inputCostUsd,
+            outputCostUsd = calc.outputCostUsd,
+            totalCostUsd = calc.totalCostUsd,
+            isPartialFailure = isPartialFailure
+        )
+        _uiState.update { cur ->
+            val nextRecords = cur.usageRecords + rec
+            val nextLifetimeTokens = cur.lifetimeTotalTokens + rec.totalTokens
+            val nextLifetimeCost = cur.lifetimeTotalCostUsd + rec.totalCostUsd
+            prefs.saveLastEditUsageRecords(nextRecords)
+            prefs.saveLifetimeTotals(nextLifetimeTokens, nextLifetimeCost)
+            cur.copy(
+                usageRecords = nextRecords,
+                lifetimeTotalTokens = nextLifetimeTokens,
+                lifetimeTotalCostUsd = nextLifetimeCost
+            )
+        }
+        appendLog(
+            "Cost [${UsageStage.TTS_GENERATION.label}${if (isPartialFailure) " partial" else ""}] → " +
+                "${ModelPricingCatalog.formatTokens(rec.totalTokens)} tok " +
+                "(in=${rec.promptTokens}, out=${rec.candidatesTokens}, think=${rec.thoughtsTokens}) • " +
+                ModelPricingCatalog.formatUsd(rec.totalCostUsd)
+        )
     }
 
     // ---- Custom Vision Models (Universal Slot 1 & Video Slot 2) ----
@@ -3120,6 +3692,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             emptyList()
         }
+        val ttsCfg = buildTtsRuntimeConfig()
         val pack = ExternalStudioScriptHelper.buildAiStudioWebPack(
             userPrompt = cur.extraNotes.trim(),
             clips = cur.userClips,
@@ -3138,9 +3711,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             userClipTracking = clipTrackings,
             outputMode = cur.outputMode,
             imageFormat = imgFormat,
-            includeQrInstructions = cur.isQrGenerationEnabled
+            includeQrInstructions = cur.isQrGenerationEnabled,
+            ttsConfig = ttsCfg
         )
-        appendLog("Built AI Studio Web Prompt Pack (mode=${cur.outputMode.label}, ${cur.userClips.size} aligned clip(s), refAudio=${refAudioBuffer != null}, customAudio=${customAudioBuffer != null}, refTracked=${refTrack != null}, clipTracked=${clipTrackings.size}, qrInstr=${cur.isQrGenerationEnabled}).")
+        appendLog("Built AI Studio Web Prompt Pack (mode=${cur.outputMode.label}, ${cur.userClips.size} aligned clip(s), refAudio=${refAudioBuffer != null}, customAudio=${customAudioBuffer != null}, refTracked=${refTrack != null}, clipTracked=${clipTrackings.size}, qrInstr=${cur.isQrGenerationEnabled}, ttsVoice=${ttsCfg.defaultVoiceId}).")
         return pack
     }
 
@@ -3219,6 +3793,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 syncCrashCheckpoint("Stage 2: Offline Validate (${canvasW}x${canvasH})", inProgress = true, forceFlush = true)
                 tracker.setStatus("Initializing QuickJS & validating ${if (isImageMode) "image" else "frames"}...", 0.5f)
 
+                syncTtsRuntimeConfig()
                 services.quickJsRunner.setReferenceAudioSource(cur.refFile, refAudioBuffer)
                 services.quickJsRunner.setReferenceTelemetry(
                     durationSec = cur.refDurationSec,
@@ -3374,6 +3949,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     emptyList()
                 }
+                val ttsCfg = buildTtsRuntimeConfig()
                 val stage2Prompt = if (hasRef && cur.refAnalysis != null) {
                     StagePromptFactory.buildStage2WithRefPrompt(
                         extraNotes = extraNotes,
@@ -3390,7 +3966,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         includeQrInstructions = cur.isQrGenerationEnabled,
                         refHasAudio = (refAudioBuffer != null),
                         customAudioName = cur.customAudioName,
-                        customAudioDurationSec = cur.customAudioDurationSec
+                        customAudioDurationSec = cur.customAudioDurationSec,
+                        ttsConfig = ttsCfg
                     )
                 } else {
                     StagePromptFactory.buildStage2NoRefPrompt(
@@ -3402,7 +3979,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         userClipTracking = clipTrackings,
                         outputMode = cur.outputMode,
                         imageFormat = imgFormat,
-                        includeQrInstructions = cur.isQrGenerationEnabled
+                        includeQrInstructions = cur.isQrGenerationEnabled,
+                        ttsConfig = ttsCfg
                     )
                 }
 
@@ -3562,6 +4140,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 syncCrashCheckpoint("Stage 2: Compile & Validate (${canvasW}x${canvasH})", inProgress = true, forceFlush = true)
+                syncTtsRuntimeConfig()
                 services.quickJsRunner.setReferenceAudioSource(cur.refFile, refAudioBuffer)
                 services.quickJsRunner.setReferenceTelemetry(
                     durationSec = cur.refDurationSec,
@@ -3845,6 +4424,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         val playableMp4 = activePlayableVideoFile(st)
         if (playableMp4 != null && !st.isMaskEditActive) {
+            stopTtsVoicePreview()
             if (st.isPlaying) {
                 _uiState.update { it.copy(isPlaying = false) }
             } else {
@@ -3864,6 +4444,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        stopTtsVoicePreview()
         seekJob?.cancel()
         seekJob = null
         val startT = if (st.currentTimeSec >= st.totalDurationSec - 0.05f) 0f else st.currentTimeSec
@@ -4769,6 +5350,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             "Selected Model: ${st.selectedModel.ifBlank { "None" }}",
             if (st.apiProvider == ProviderMode.AI_STUDIO) "Thinking Level: ${st.thinkingLevel.wireValue}" else null,
             "API Keys Count: ${st.apiKeys.size}",
+            "TTS Model: ${st.selectedTtsModel.ifBlank { "None" }}",
+            "TTS Default Voice: ${st.selectedDefaultTtsVoiceName} (${st.selectedDefaultTtsVoiceId})",
+            "TTS Style / Emotion: ${st.defaultTtsStyle.ifBlank { "None" }}",
+            "TTS Language / Encoding: ${st.ttsLanguageCode.ifBlank { "Auto" }} / ${st.ttsAudioEncoding}",
             "Slot 1 Photo Vision: $slot1Summary",
             "Slot 2 Video Vision: $slot2Summary",
             "Reference Source: $refDesc",
@@ -4823,12 +5408,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         if (customBuf != null) {
             val allowScript = scriptBuf != null && (
-                audioOrigin == ScriptAudioOrigin.TIMELINE_MIX ||
+                audioOrigin == ScriptAudioOrigin.TTS ||
+                    audioOrigin == ScriptAudioOrigin.TIMELINE_MIX ||
                     audioOrigin == ScriptAudioOrigin.TRIMMED_CUSTOM ||
                     shouldUseScriptAudioWithCustom(st.extraNotes, st.pipelineCodeText)
                 )
             return if (allowScript) {
                 val label = when {
+                    audioOrigin == ScriptAudioOrigin.TTS -> "script/tts"
                     audioOrigin == ScriptAudioOrigin.TIMELINE_MIX -> "script/timeline-mix"
                     audioOrigin == ScriptAudioOrigin.TRIMMED_CUSTOM || isCustomAudioTrimmedInCode(st.pipelineCodeText) -> "script/trimmed-custom"
                     else -> "script/user-override"
@@ -4841,12 +5428,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         if (refBuf != null) {
             val allowScript = scriptBuf != null && (
-                audioOrigin == ScriptAudioOrigin.TIMELINE_MIX ||
+                audioOrigin == ScriptAudioOrigin.TTS ||
+                    audioOrigin == ScriptAudioOrigin.TIMELINE_MIX ||
                     audioOrigin == ScriptAudioOrigin.TRIMMED_REF ||
                     shouldUseScriptAudioWithReference(st.extraNotes, st.pipelineCodeText)
                 )
             return if (allowScript) {
                 val label = when {
+                    audioOrigin == ScriptAudioOrigin.TTS -> "script/tts"
                     audioOrigin == ScriptAudioOrigin.TIMELINE_MIX -> "script/timeline-mix"
                     audioOrigin == ScriptAudioOrigin.TRIMMED_REF || isReferenceAudioTrimmedInCode(st.pipelineCodeText) -> "script/trimmed-reference"
                     else -> "script/user-override"
@@ -4859,6 +5448,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         return if (scriptBuf != null) {
             val label = when (audioOrigin) {
+                ScriptAudioOrigin.TTS -> "script/tts"
                 ScriptAudioOrigin.TIMELINE_MIX -> "script/timeline-mix"
                 ScriptAudioOrigin.TRIMMED_REF -> "script/trimmed-reference"
                 ScriptAudioOrigin.TRIMMED_CUSTOM -> "script/trimmed-custom"
@@ -5060,6 +5650,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         trackingJob?.cancel()
         seekJob?.cancel()
         trimThumbJob?.cancel()
+        stopTtsVoicePreview()
         audioPlayer.stop()
         playbackJob?.cancel()
         if (!exportCoordinator.isTaskActive()) {
