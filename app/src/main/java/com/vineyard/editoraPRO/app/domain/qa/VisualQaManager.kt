@@ -456,7 +456,7 @@ class VisualQaManager(
             onResetStreamPhase()
 
             val clipSummaries = clips.mapIndexed { idx, c ->
-                """{"clipIndex":$idx,"type":"${if (c.isImage) "image" else "video"}","name":${json.encodeToString(c.name)},"durationSec":${"%.2f".format(c.durationSec)},"width":${c.width},"height":${c.height},"hasAudio":${c.hasAudio},"audioDurationSec":${"%.2f".format(c.audioDurationSec)}}"""
+                """{"clipIndex":$idx,"type":"${if (c.isImage) "image" else "video"}","name":${json.encodeToString(c.name)},"durationSec":${"%.2f".format(c.durationSec)},"width":${c.width},"height":${c.height},"hasAudio":${c.hasAudio},"audioDurationSec":${"%.2f".format(c.effectiveAudioDurationSec)}}"""
             }.joinToString(",", "[", "]")
 
             val imageModeRewriteNote = if (isImageMode) {
@@ -500,7 +500,7 @@ class VisualQaManager(
                 if (isImageMode) {
                     "7. DURATION & AUDIO: Still Image Mode — return `totalDurationSec: 1.0` and skip audio extraction."
                 } else {
-                    "7. DURATION & AUDIO: Read `runtime.refInfo` / `runtime.customAudioInfo`, call `runtime.setDuration(...)` when matching audio/segment lengths dynamically, and use `await runtime.setAudioTimeline([...])` for any multi-source switching, trimming, muting, or ducking. Keep Reference Video / Custom Audio untouched (leave audio APIs uncalled) unless the user prompt explicitly requests trimming, muting, or switching to user clip audio. Sync cuts and exponential ease-out zoom pulses to `runtime.refInfo.beats` / `runtime.customAudioInfo.beats` / `sceneCuts`."
+                    "7. DURATION & AUDIO: Read `runtime.refInfo` / `runtime.customAudioInfo`, call `runtime.setDuration(...)` when matching audio/segment lengths dynamically, and use `await runtime.setAudioTimeline([...])` for any multi-source switching, trimming, muting, or ducking. Keep Reference Video / Custom Audio untouched (leave audio APIs uncalled) unless the user prompt explicitly requests trimming, muting, or switching to user clip audio. Preserve any existing valid `runtime.generateTts(...)` narration/dialogue and its `setAudioTimeline(...)` mixing unless the user prompt/feedback explicitly asks to change or remove TTS. Sync cuts and exponential ease-out zoom pulses to `runtime.refInfo.beats` / `runtime.customAudioInfo.beats` / `sceneCuts`."
                 },
                 "8. Do NOT redeclare `const tools = ...`. Declare all variables cleanly inside each `if/else` branch.",
                 "",
@@ -662,6 +662,7 @@ class VisualQaManager(
                 }
             },
             "- If tinting/masking with `globalCompositeOperation = 'source-in'` or `'destination-in'`, ALWAYS do it on an isolated offscreen `runtime.getCanvas('maskTemp', width, height)`. NEVER use `putImageData()` with `destination-in`; for background removal or cutouts, call `await runtime.segmentSam(frame, Math.min(width, 720), Math.min(height, 720), {}, 0.14)` directly (which returns a transparent RGBA cutout canvas) and draw it over a clean backdrop (or leave transparent in PNG Still Image Mode when background removal is requested).",
+            "- Preserve any valid `runtime.generateTts(...)` and `runtime.setAudioTimeline(...)` speech/audio logic unless the error message directly originates from TTS arguments or a missing TTS API key.",
             "- Compute all coordinates, sizes, line widths, and fonts proportionally from `(width, height)`.",
             "- Use `t` in seconds (`0` to `duration`); never multiply `t * duration`.",
             if (isImageMode) {
