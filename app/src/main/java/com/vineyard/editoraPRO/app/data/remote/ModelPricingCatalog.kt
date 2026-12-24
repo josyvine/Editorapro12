@@ -22,6 +22,33 @@ data class CostCalculation(
 object ModelPricingCatalog {
 
     val DEFAULT_RULES: List<ModelPricingRule> = listOf(
+        // Gemini Dedicated TTS family (placed before base LLM names so prefix matching resolves TTS rates accurately)
+        ModelPricingRule(
+            modelId = "gemini-3.8-flash-tts",
+            inputPer1M = 0.50,  // Promo through Dec 31, 2026; $1.00 from Jan 1, 2027 (override anytime in 3B)
+            outputPer1M = 9.00  // Audio output tokens; $18.00 from Jan 1, 2027
+        ),
+        ModelPricingRule(
+            modelId = "gemini-3.8-flash-lite-tts",
+            inputPer1M = 0.50,  // Promo through Dec 31, 2026; $1.00 from Jan 1, 2027
+            outputPer1M = 6.00  // Audio output tokens; $12.00 from Jan 1, 2027
+        ),
+        ModelPricingRule(
+            modelId = "gemini-3.1-flash-tts-preview",
+            inputPer1M = 1.00,
+            outputPer1M = 20.00
+        ),
+        ModelPricingRule(
+            modelId = "gemini-2.5-flash-preview-tts",
+            inputPer1M = 0.50,
+            outputPer1M = 10.00
+        ),
+        ModelPricingRule(
+            modelId = "gemini-2.5-pro-preview-tts",
+            inputPer1M = 1.00,
+            outputPer1M = 20.00
+        ),
+
         // Gemini 4 family
         ModelPricingRule(
             modelId = "gemini-4-neon",
