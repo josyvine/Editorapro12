@@ -32,6 +32,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -41,47 +42,82 @@ class AiStudioService(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val uploadedUriCache = ConcurrentHashMap<String, UploadedFileRecord>()
+    private val speechCapableModelNames = ConcurrentHashMap.newKeySet<String>()
+
+    fun isSpeechCapableModel(modelName: String): Boolean {
+        val clean = modelName.removePrefix("models/").trim().lowercase(Locale.US)
+        return speechCapableModelNames.contains(clean)
+    }
 
     suspend fun fetchLiveModels(
         apiKey: String,
         onLog: (String) -> Unit
     ): List<GeminiModelInfo> = withContext(Dispatchers.IO) {
         val base = SecurityGuard.getAiStudioBaseUrl()
-        val url = "$base/v1beta/models?key=${URLEncoder.encode(apiKey, "UTF-8")}"
-        onLog("Querying GET /v1beta/models for live AI Studio models...")
+        val results = mutableListOf<GeminiModelInfo>()
+        val seenTokens = mutableSetOf<String>()
+        var pageToken: String? = null
+        onLog("Querying GET /v1beta/models?pageSize=200 for live AI Studio models (incl. TTS)...")
 
-        val req = Request.Builder().url(url).get().build()
-        val call = httpClient.newCall(req)
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
+        speechCapableModelNames.clear()
 
         try {
-            call.execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val msg = extractErrorMessage(bodyStr) ?: "Fetch failed"
-                    throw GeminiHttpException(resp.code, "[HTTP ${resp.code}] $msg")
+            do {
+                val tokenParam = if (!pageToken.isNullOrBlank()) {
+                    "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}"
+                } else {
+                    ""
                 }
-                val root = json.parseToJsonElement(bodyStr).jsonObject
-                val arr = root["models"]?.jsonArray ?: return@withContext emptyList()
-                arr.mapNotNull { el ->
-                    val obj = el.jsonObject
-                    val methods = obj["supportedGenerationMethods"]?.jsonArray
-                        ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
-                    if (!methods.contains("generateContent")) return@mapNotNull null
-                    GeminiModelInfo(
-                        name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null,
-                        displayName = obj["displayName"]?.jsonPrimitive?.contentOrNull ?: "",
-                        description = obj["description"]?.jsonPrimitive?.contentOrNull ?: "",
-                        inputTokenLimit = obj["inputTokenLimit"]?.jsonPrimitive?.intOrNull,
-                        outputTokenLimit = obj["outputTokenLimit"]?.jsonPrimitive?.intOrNull
-                    )
+                val url = "$base/v1beta/models?pageSize=200$tokenParam&key=${URLEncoder.encode(apiKey, "UTF-8")}"
+                val req = Request.Builder().url(url).get().build()
+                val call = httpClient.newCall(req)
+                val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
+
+                pageToken = try {
+                    call.execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            val msg = extractErrorMessage(bodyStr) ?: "Fetch failed"
+                            throw GeminiHttpException(resp.code, "[HTTP ${resp.code}] $msg")
+                        }
+                        val root = json.parseToJsonElement(bodyStr).jsonObject
+                        val arr = root["models"]?.jsonArray
+                        if (arr != null) {
+                            for (el in arr) {
+                                val obj = el.jsonObject
+                                val modelName = obj["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                                val methods = obj["supportedGenerationMethods"]?.jsonArray
+                                    ?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                                val cleanLower = modelName.removePrefix("models/").trim().lowercase(Locale.US)
+                                val hasSpeechMethod = methods.contains("generateSpeech")
+                                val isTts = cleanLower.contains("tts") || hasSpeechMethod
+                                if (hasSpeechMethod) {
+                                    speechCapableModelNames.add(cleanLower)
+                                }
+                                if (!methods.contains("generateContent") && !isTts) continue
+                                results.add(
+                                    GeminiModelInfo(
+                                        name = modelName,
+                                        displayName = obj["displayName"]?.jsonPrimitive?.contentOrNull ?: "",
+                                        description = obj["description"]?.jsonPrimitive?.contentOrNull ?: "",
+                                        inputTokenLimit = obj["inputTokenLimit"]?.jsonPrimitive?.intOrNull,
+                                        outputTokenLimit = obj["outputTokenLimit"]?.jsonPrimitive?.intOrNull
+                                    )
+                                )
+                            }
+                        }
+                        root["nextPageToken"]?.jsonPrimitive?.contentOrNull
+                            ?.takeIf { it.isNotBlank() && seenTokens.add(it) }
+                    }
+                } finally {
+                    cancelHandle?.dispose()
                 }
-            }
+            } while (!pageToken.isNullOrBlank())
+
+            results
         } catch (e: IOException) {
             if (!coroutineContext.isActive) throw CancellationException("Cancelled by user.")
             throw e
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 
