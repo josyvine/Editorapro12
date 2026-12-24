@@ -3,7 +3,7 @@ package com.vineyard.editoraPRO.app.domain.engine
 /**
  * Pure JavaScript Canvas2D proxy, ImageData/Gradient wrappers, OfflineAudioContext shim,
  * and `runtime` object bindings executed inside QuickJS.
- * All media, canvas, shader, vision, and audio APIs are 100% dynamic and resolve on the fly.
+ * All media, canvas, shader, vision, audio, and TTS APIs are 100% dynamic and resolve on the fly.
  */
 object JsRuntimeBootstrap {
 
@@ -157,6 +157,7 @@ object JsRuntimeBootstrap {
               const low = src.trim().toLowerCase();
               if (low === "ref" || low === "reference") return "ref";
               if (low === "custom" || low === "music") return "custom";
+              if (low.startsWith("tts:")) return low;
               if (low.startsWith("clip:")) return low;
               if (low.startsWith("__clip_")) return "clip:" + low.slice(7);
               const numVal = Number(low);
@@ -484,10 +485,109 @@ object JsRuntimeBootstrap {
                 beats: []
               };
             },
+            get ttsInfo() {
+              if (globalThis.__ttsInfo && typeof globalThis.__ttsInfo === "object") {
+                return globalThis.__ttsInfo;
+              }
+              return {
+                available: false,
+                defaultModel: "gemini-3.8-flash-tts",
+                defaultVoice: "Kore",
+                defaultVoiceName: "Kore",
+                defaultStyle: "",
+                languageCode: "",
+                encoding: "LINEAR16",
+                expressionTags: [
+                  "<gasp>", "<laugh>", "<chuckle>", "<sigh>", "<cough>",
+                  "<breath>", "<throat-clearing>", "<yawn>", "<sniff>",
+                  "<short pause>", "<long pause>"
+                ]
+              };
+            },
             setDuration: function(durationSec) {
               const d = Number(durationSec);
               if (Number.isFinite(d) && d > 0.1) {
                 __host.setDuration(d);
+              }
+            },
+            generateTts: async function(textOrConfig, options) {
+              const opts = (options && typeof options === "object") ? options : {};
+              const payload = {
+                text: "",
+                voice: String(opts.voice || opts.voiceId || opts.voiceName || ""),
+                style: String(opts.style || opts.emotion || opts.tone || ""),
+                speaker: String(opts.speaker || ""),
+                language: String(opts.language || opts.languageCode || ""),
+                model: String(opts.model || opts.modelId || ""),
+                encoding: String(opts.encoding || ""),
+                turns: []
+              };
+              if (opts.temperature !== undefined && opts.temperature !== null && Number.isFinite(Number(opts.temperature))) {
+                payload.temperature = Number(opts.temperature);
+              }
+              if (opts.sendTemperature !== undefined && opts.sendTemperature !== null) {
+                payload.sendTemperature = !!opts.sendTemperature;
+              }
+
+              if (typeof textOrConfig === "string") {
+                payload.text = textOrConfig;
+              } else if (Array.isArray(textOrConfig)) {
+                payload.turns = textOrConfig.map(function(item, idx) {
+                  const t = (typeof item === "string") ? { text: item } : (item || {});
+                  return {
+                    speaker: String(t.speaker || t.character || ("Speaker " + (idx + 1))),
+                    voice: String(t.voice || t.voiceId || t.voiceName || ""),
+                    style: String(t.style || t.emotion || t.tone || ""),
+                    text: String(t.text || t.line || t.script || "")
+                  };
+                });
+              } else if (textOrConfig && typeof textOrConfig === "object") {
+                if (Array.isArray(textOrConfig.turns)) {
+                  payload.turns = textOrConfig.turns.map(function(item, idx) {
+                    const t = (typeof item === "string") ? { text: item } : (item || {});
+                    return {
+                      speaker: String(t.speaker || t.character || ("Speaker " + (idx + 1))),
+                      voice: String(t.voice || t.voiceId || t.voiceName || ""),
+                      style: String(t.style || t.emotion || t.tone || ""),
+                      text: String(t.text || t.line || t.script || "")
+                    };
+                  });
+                }
+                if (textOrConfig.text !== undefined) payload.text = String(textOrConfig.text || "");
+                if (!payload.voice && (textOrConfig.voice || textOrConfig.voiceId || textOrConfig.voiceName)) {
+                  payload.voice = String(textOrConfig.voice || textOrConfig.voiceId || textOrConfig.voiceName);
+                }
+                if (!payload.style && (textOrConfig.style || textOrConfig.emotion || textOrConfig.tone)) {
+                  payload.style = String(textOrConfig.style || textOrConfig.emotion || textOrConfig.tone);
+                }
+                if (!payload.speaker && textOrConfig.speaker) {
+                  payload.speaker = String(textOrConfig.speaker);
+                }
+                if (!payload.language && (textOrConfig.language || textOrConfig.languageCode)) {
+                  payload.language = String(textOrConfig.language || textOrConfig.languageCode);
+                }
+                if (!payload.model && (textOrConfig.model || textOrConfig.modelId)) {
+                  payload.model = String(textOrConfig.model || textOrConfig.modelId);
+                }
+                if (!payload.encoding && textOrConfig.encoding) {
+                  payload.encoding = String(textOrConfig.encoding);
+                }
+                if (payload.temperature === undefined && textOrConfig.temperature !== undefined && Number.isFinite(Number(textOrConfig.temperature))) {
+                  payload.temperature = Number(textOrConfig.temperature);
+                }
+                if (payload.sendTemperature === undefined && textOrConfig.sendTemperature !== undefined) {
+                  payload.sendTemperature = !!textOrConfig.sendTemperature;
+                }
+              }
+
+              const p = __hostAsync.generateTts(payload);
+              globalThis.__pendingAudioPromises.push(p);
+              try {
+                const res = await p;
+                return _makeAudioBuffer(res);
+              } finally {
+                const idx = globalThis.__pendingAudioPromises.indexOf(p);
+                if (idx >= 0) globalThis.__pendingAudioPromises.splice(idx, 1);
               }
             },
             setAudioTimeline: async function(segments) {
@@ -529,7 +629,8 @@ object JsRuntimeBootstrap {
 
                 if (rawSource && typeof rawSource === "object" && !rawSource.__directSourceTag) {
                   const isClipObj = (typeof rawSource.clipIndex === "number") || (rawSource.__handle && String(rawSource.__handle).startsWith("__clip_"));
-                  if (!isClipObj) {
+                  const isTaggedTts = rawSource.__audioSourceTag && String(rawSource.__audioSourceTag).startsWith("tts:");
+                  if (!isClipObj && !isTaggedTts) {
                     const extracted = _extractInterleavedBytes(rawSource);
                     if (extracted && extracted.bytes.length > 0) {
                       payload.sourceTag = "buffer";
@@ -745,6 +846,10 @@ object JsRuntimeBootstrap {
                   Number(buf.__directStartSec) || 0,
                   buf.__directEndSec !== undefined ? Number(buf.__directEndSec) : -1
                 );
+                return;
+              }
+              if (buf.__audioSourceTag && String(buf.__audioSourceTag).startsWith("tts:") && typeof __host.setAudioFromSourceSlice === "function") {
+                __host.setAudioFromSourceSlice(String(buf.__audioSourceTag), 0, -1);
                 return;
               }
               const extracted = _extractInterleavedBytes(buf);
