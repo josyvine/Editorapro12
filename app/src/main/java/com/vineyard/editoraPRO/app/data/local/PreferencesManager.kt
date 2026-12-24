@@ -12,6 +12,8 @@ import com.vineyard.editoraPRO.app.data.model.ModelPricingRule
 import com.vineyard.editoraPRO.app.data.model.ProviderMode
 import com.vineyard.editoraPRO.app.data.model.SectionUsageRecord
 import com.vineyard.editoraPRO.app.data.model.ThinkingLevel
+import com.vineyard.editoraPRO.app.data.model.TtsCatalog
+import com.vineyard.editoraPRO.app.data.model.TtsVoice
 import kotlinx.serialization.json.Json
 
 class PreferencesManager(context: Context) {
@@ -89,6 +91,111 @@ class PreferencesManager(context: Context) {
 
     fun setOptionsPromptExpanded(expanded: Boolean) {
         prefs.edit().putBoolean(KEY_OPTIONS_PROMPT_EXPANDED, expanded).apply()
+    }
+
+    // ---- Gemini Dedicated TTS Preferences ----
+
+    fun getTtsModels(): List<GeminiModelInfo> {
+        val raw = prefs.getString(KEY_TTS_MODELS, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<GeminiModelInfo>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun saveTtsModels(models: List<GeminiModelInfo>) {
+        prefs.edit().putString(KEY_TTS_MODELS, json.encodeToString(models)).apply()
+    }
+
+    fun getSelectedTtsModel(): String =
+        prefs.getString(KEY_TTS_SELECTED_MODEL, TtsCatalog.DEFAULT_TTS_MODEL) ?: TtsCatalog.DEFAULT_TTS_MODEL
+
+    fun saveSelectedTtsModel(modelId: String) {
+        prefs.edit().putString(KEY_TTS_SELECTED_MODEL, modelId).apply()
+    }
+
+    fun getTtsVoices(): List<TtsVoice> {
+        val raw = prefs.getString(KEY_TTS_VOICES, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<TtsVoice>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun saveTtsVoices(voices: List<TtsVoice>) {
+        prefs.edit().putString(KEY_TTS_VOICES, json.encodeToString(voices)).apply()
+    }
+
+    fun getDefaultTtsVoiceId(): String =
+        prefs.getString(KEY_TTS_DEFAULT_VOICE_ID, TtsCatalog.DEFAULT_VOICE_ID) ?: TtsCatalog.DEFAULT_VOICE_ID
+
+    fun saveDefaultTtsVoiceId(voiceId: String) {
+        prefs.edit().putString(KEY_TTS_DEFAULT_VOICE_ID, voiceId).apply()
+    }
+
+    fun getDefaultTtsStyle(): String =
+        prefs.getString(KEY_TTS_DEFAULT_STYLE, "") ?: ""
+
+    fun saveDefaultTtsStyle(style: String) {
+        prefs.edit().putString(KEY_TTS_DEFAULT_STYLE, style).apply()
+    }
+
+    fun getTtsLanguageCode(): String =
+        prefs.getString(KEY_TTS_LANGUAGE_CODE, "") ?: ""
+
+    fun saveTtsLanguageCode(code: String) {
+        prefs.edit().putString(KEY_TTS_LANGUAGE_CODE, code).apply()
+    }
+
+    fun getTtsAudioEncoding(): String =
+        prefs.getString(KEY_TTS_AUDIO_ENCODING, "LINEAR16") ?: "LINEAR16"
+
+    fun saveTtsAudioEncoding(encoding: String) {
+        prefs.edit().putString(KEY_TTS_AUDIO_ENCODING, encoding).apply()
+    }
+
+    fun getTtsTemperature(): Float =
+        prefs.getFloat(KEY_TTS_TEMPERATURE, 1.0f).coerceIn(0f, 2f)
+
+    fun saveTtsTemperature(temperature: Float) {
+        prefs.edit().putFloat(KEY_TTS_TEMPERATURE, temperature.coerceIn(0f, 2f)).apply()
+    }
+
+    fun getTtsSendTemperature(): Boolean =
+        prefs.getBoolean(KEY_TTS_SEND_TEMPERATURE, false)
+
+    fun saveTtsSendTemperature(send: Boolean) {
+        prefs.edit().putBoolean(KEY_TTS_SEND_TEMPERATURE, send).apply()
+    }
+
+    fun isTtsVoicesExpanded(defaultWhenUnset: Boolean = false): Boolean {
+        return if (prefs.contains(KEY_TTS_VOICES_EXPANDED)) {
+            prefs.getBoolean(KEY_TTS_VOICES_EXPANDED, defaultWhenUnset)
+        } else {
+            defaultWhenUnset
+        }
+    }
+
+    fun setTtsVoicesExpanded(expanded: Boolean) {
+        prefs.edit().putBoolean(KEY_TTS_VOICES_EXPANDED, expanded).apply()
+    }
+
+    fun isTtsConfigExpanded(defaultWhenUnset: Boolean = false): Boolean {
+        return if (prefs.contains(KEY_TTS_CONFIG_EXPANDED)) {
+            prefs.getBoolean(KEY_TTS_CONFIG_EXPANDED, defaultWhenUnset)
+        } else {
+            defaultWhenUnset
+        }
+    }
+
+    fun setTtsConfigExpanded(expanded: Boolean) {
+        prefs.edit().putBoolean(KEY_TTS_CONFIG_EXPANDED, expanded).apply()
+    }
+
+    fun isTtsPromptOptionsExpanded(defaultWhenUnset: Boolean = false): Boolean {
+        return if (prefs.contains(KEY_TTS_PROMPT_OPTIONS_EXPANDED)) {
+            prefs.getBoolean(KEY_TTS_PROMPT_OPTIONS_EXPANDED, defaultWhenUnset)
+        } else {
+            defaultWhenUnset
+        }
+    }
+
+    fun setTtsPromptOptionsExpanded(expanded: Boolean) {
+        prefs.edit().putBoolean(KEY_TTS_PROMPT_OPTIONS_EXPANDED, expanded).apply()
     }
 
     // ---- Clean Export Credits (AdMob Rewarded Watermark Removal) ----
@@ -283,5 +390,19 @@ class PreferencesManager(context: Context) {
         private const val KEY_CUSTOM_VIDEO_MODEL_DECODER_PATH = "avd_custom_video_model_decoder_path_v1"
         private const val KEY_CUSTOM_VIDEO_MODEL_NAME = "avd_custom_video_model_name_v1"
         private const val KEY_CUSTOM_VIDEO_SLOT_PROFILE = "avd_custom_video_slot_profile_v1"
+
+        // Gemini Dedicated TTS Preferences
+        private const val KEY_TTS_MODELS = "avd_tts_live_models_v1"
+        private const val KEY_TTS_SELECTED_MODEL = "avd_tts_selected_model_v1"
+        private const val KEY_TTS_VOICES = "avd_tts_live_voices_v1"
+        private const val KEY_TTS_DEFAULT_VOICE_ID = "avd_tts_default_voice_id_v1"
+        private const val KEY_TTS_DEFAULT_STYLE = "avd_tts_default_style_v1"
+        private const val KEY_TTS_LANGUAGE_CODE = "avd_tts_language_code_v1"
+        private const val KEY_TTS_AUDIO_ENCODING = "avd_tts_audio_encoding_v1"
+        private const val KEY_TTS_TEMPERATURE = "avd_tts_temperature_v1"
+        private const val KEY_TTS_SEND_TEMPERATURE = "avd_tts_send_temperature_v1"
+        private const val KEY_TTS_VOICES_EXPANDED = "avd_tts_voices_expanded_v1"
+        private const val KEY_TTS_CONFIG_EXPANDED = "avd_tts_config_expanded_v1"
+        private const val KEY_TTS_PROMPT_OPTIONS_EXPANDED = "avd_tts_prompt_options_expanded_v1"
     }
 }
