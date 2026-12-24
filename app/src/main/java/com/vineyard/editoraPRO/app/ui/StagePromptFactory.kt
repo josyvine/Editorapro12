@@ -7,6 +7,7 @@ import com.vineyard.editoraPRO.app.data.model.OutputMode
 import com.vineyard.editoraPRO.app.data.model.ReferenceBlueprint
 import com.vineyard.editoraPRO.app.data.model.TrackingExportFormatter
 import com.vineyard.editoraPRO.app.data.remote.GeminiPrompts
+import com.vineyard.editoraPRO.app.domain.engine.TtsRuntimeConfig
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.math.max
@@ -16,7 +17,8 @@ import kotlin.math.roundToInt
  * Exact 1:1 Stage 1 and Stage 2 prompt builders preserving every prompt contract,
  * 5-model selection rule, and RUNTIME_DOC_STRING from the specification.
  * Supports both Video Mode (MP4) and Image Mode (still image in original PNG/JPEG format)
- * with optional QR user instruction bundle generation for script sharing.
+ * with optional QR user instruction bundle generation for script sharing,
+ * plus conditional on-the-fly Gemini Dedicated TTS directives.
  */
 object StagePromptFactory {
 
@@ -113,7 +115,8 @@ object StagePromptFactory {
         includeQrInstructions: Boolean = false,
         refHasAudio: Boolean = false,
         customAudioName: String = "",
-        customAudioDurationSec: Float = 0f
+        customAudioDurationSec: Float = 0f,
+        ttsConfig: TtsRuntimeConfig = TtsRuntimeConfig()
     ): String {
         val meta = refAnalysis.meta
         val firstAsset = clips.firstOrNull()
@@ -139,6 +142,12 @@ object StagePromptFactory {
                 "   * FORBIDDEN: NEVER call `runtime.extractAudio(...)` or override Reference Audio with user clip audio just because a video clip was visually trimmed in `editPlan`, and NEVER overwrite Reference Audio with `OfflineAudioContext` synth audio unless explicitly instructed by the prompt!"
             else ->
                 "10. DYNAMIC AUDIO TIMELINE & ON-THE-FLY TRIMMING (NO LOCAL REF AUDIO): Inside `init(clips)`, use `await runtime.setAudioTimeline(segments)` or `await runtime.extractAudioRange(...)` for dynamic audio sequencing across clips. When trimming a video clip `[inSec, outSec]` with its audio, schedule it in `setAudioTimeline` or pass it to `runtime.setAudioBuffer(ab)`, and call `runtime.setDuration(totalSec)` to size the output cleanly. Synthesize with `OfflineAudioContext` if no clip audio exists and procedural rhythm is required."
+        }
+
+        val ttsDirectiveLines = if (outputMode == OutputMode.IMAGE) {
+            emptyList()
+        } else {
+            listOf("", GeminiPrompts.buildTtsPromptDirective(ttsConfig = ttsConfig, includeTemplate = false))
         }
 
         val imageModeHeader = if (outputMode == OutputMode.IMAGE) {
@@ -226,7 +235,8 @@ object StagePromptFactory {
             } else null
         ) + imageModeHeader + trackingLines + listOf(
             "",
-            GeminiPrompts.RUNTIME_DOC_STRING,
+            GeminiPrompts.RUNTIME_DOC_STRING
+        ) + ttsDirectiveLines + listOf(
             "",
             GeminiPrompts.ENGINE_SELECTION_RULES,
             "",
@@ -245,7 +255,7 @@ object StagePromptFactory {
             "9. CUTOUTS, BACKGROUND REMOVAL & CUSTOM SLOT ROUTING (CRITICAL):",
             "   - USER ENGINE OVERRIDE: If the user prompt specifies an engine (`EdgeSAM`, `SAM`, `Slot 1`, `Slot 2`, `MediaPipe`), ALWAYS use that exact engine (`runtime.segmentSam` for EdgeSAM/SAM/Slot 1/Slot 2; `runtime.segmentMediaPipe` for MediaPipe).",
             "   - DEFAULT CUTOUT ROUTING: For background removal (`remove background`, `keep only my body`, `isolate subject`, `cutout`), prefer `const cutout = await runtime.segmentSam(frame, Math.min(width, 720), Math.min(height, 720), {}, 0.14);` — it automatically routes through Custom Slot 2 (Video Tracking) if loaded, Custom Slot 1 (Universal Cutout) for photos & video fallback, or Built-in EdgeSAM when slots are empty! Only use `runtime.segmentMediaPipe` when explicitly requested by the user or for fast multi-person crowd tracking.",
-            "   - BACKGROUND REMOVAL VS. KEEP ORIGINAL BODY: When the user asks to remove the background (`remove background`, `keep only my body`, `keep my body original`), NEVER draw the original unmasked video `frame` onto `ctx` as the background (`runtime.drawCover(ctx, frame, ...)` on main `ctx`)! First paint a clean backdrop (solid `#000000`, dark studio gradient `#141923` to `#0b0e14`, or stylized scene), then draw `cutout` directly using `runtime.drawCover(ctx, cutout, 0, 0, width, height, 1.0)` so the subject's original RGB face, skin, and clothes stay 100% intact (NOT a black/dark silhouette!). Only keep the original video background if the user explicitly asks to keep their background/premises intact.",
+            "   - BACKGROUND REMOVAL VS. KEEP ORIGINAL BODY: When the user asks to remove the background (`remove background`, `keep only my body`, `keep my body original`), NEVER draw the original unmasked video `frame` onto `ctx` as the background (`runtime.drawCover(ctx, frame, ...)` on main `ctx`)! Paint a clean backdrop (solid `#000000`, dark studio gradient `#141923` to `#0b0e14`, or stylized scene) FIRST, then draw `cutout` directly using `runtime.drawCover(ctx, cutout, 0, 0, width, height, 1.0)` so the subject's original RGB face, skin, and clothes stay 100% intact (NOT a black/dark silhouette!). Only keep the original video background if the user explicitly asks to keep their background/premises intact.",
             "   - Reuse a single consistent `(segW, segH)` per clip (e.g. `Math.min(width, 720)`) so mask caching is fast across frames. Use `runtime.chromaKey(...)` for green-screen removal.",
             audioRule10,
             "11. EXACT TILE PLATE & GRID SIZING: If one of the user's images is a background/tile grid plate, draw THAT exact tile image as the background, count its EXACT columns and rows, and fill 100% of each tile interior cleanly using `runtime.drawCover(...)`.",
@@ -265,7 +275,8 @@ object StagePromptFactory {
         userClipTracking: List<ClipTrackingReport> = emptyList(),
         outputMode: OutputMode = OutputMode.VIDEO,
         imageFormat: ImageExportFormat = ImageExportFormat.PNG,
-        includeQrInstructions: Boolean = false
+        includeQrInstructions: Boolean = false,
+        ttsConfig: TtsRuntimeConfig = TtsRuntimeConfig()
     ): String {
         val defaultDur = when {
             outputMode == OutputMode.IMAGE -> 1
@@ -276,6 +287,12 @@ object StagePromptFactory {
         val firstAsset = clips.firstOrNull()
         val clipSummaries = buildClipSummariesJson(clips)
         val trackingLines = buildTrackingPromptSection(null, userClipTracking)
+
+        val ttsDirectiveLines = if (outputMode == OutputMode.IMAGE) {
+            emptyList()
+        } else {
+            listOf("", GeminiPrompts.buildTtsPromptDirective(ttsConfig = ttsConfig, includeTemplate = false))
+        }
 
         val imageModeHeader = if (outputMode == OutputMode.IMAGE) {
             listOf(
@@ -366,7 +383,8 @@ object StagePromptFactory {
             } else null
         ) + imageModeHeader + trackingLines + listOf(
             "",
-            GeminiPrompts.RUNTIME_DOC_STRING,
+            GeminiPrompts.RUNTIME_DOC_STRING
+        ) + ttsDirectiveLines + listOf(
             "",
             GeminiPrompts.ENGINE_SELECTION_RULES,
             "",
