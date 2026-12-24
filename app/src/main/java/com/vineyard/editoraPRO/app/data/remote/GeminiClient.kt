@@ -16,6 +16,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class GeminiClient(
@@ -92,6 +93,28 @@ class GeminiClient(
             ProviderMode.AI_STUDIO -> aiStudioService.fetchLiveModels(apiKey, onLog)
             ProviderMode.VERTEX_AI -> vertexAiService.fetchLiveModels(apiKey, onLog)
         }
+    }
+
+    fun isTtsModelName(modelName: String): Boolean {
+        val clean = modelName.removePrefix("models/").trim().lowercase(Locale.US)
+        return clean.contains("tts")
+    }
+
+    fun isTtsModel(model: GeminiModelInfo): Boolean {
+        return isTtsModelName(model.name) || aiStudioService.isSpeechCapableModel(model.name)
+    }
+
+    fun segregateModels(models: List<GeminiModelInfo>): Pair<List<GeminiModelInfo>, List<GeminiModelInfo>> {
+        val standardModels = mutableListOf<GeminiModelInfo>()
+        val ttsModels = mutableListOf<GeminiModelInfo>()
+        for (model in models) {
+            if (isTtsModel(model)) {
+                ttsModels.add(model)
+            } else {
+                standardModels.add(model)
+            }
+        }
+        return standardModels to ttsModels
     }
 
     suspend fun streamGenerateContent(
