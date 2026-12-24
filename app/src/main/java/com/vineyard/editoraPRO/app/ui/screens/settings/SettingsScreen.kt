@@ -2,6 +2,7 @@ package com.vineyard.editoraPRO.app.ui.screens.settings
 
 import android.graphics.Bitmap
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -55,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +75,10 @@ import com.vineyard.editoraPRO.app.data.model.CustomVisionModelType
 import com.vineyard.editoraPRO.app.data.model.CustomVisionSlotProfile
 import com.vineyard.editoraPRO.app.data.model.ProviderMode
 import com.vineyard.editoraPRO.app.data.model.ThinkingLevel
+import com.vineyard.editoraPRO.app.data.model.TtsCatalog
+import com.vineyard.editoraPRO.app.data.model.TtsVoice
+import com.vineyard.editoraPRO.app.data.model.VoiceTypeFilter
+import com.vineyard.editoraPRO.app.data.model.isLegacyPreviewModel
 import com.vineyard.editoraPRO.app.data.remote.ModelPricingCatalog
 import com.vineyard.editoraPRO.app.ui.components.CardStepHeader
 import com.vineyard.editoraPRO.app.ui.components.EditoraButton
@@ -81,6 +87,8 @@ import com.vineyard.editoraPRO.app.ui.components.EditoraCard
 import com.vineyard.editoraPRO.app.ui.components.EditoraTextField
 import com.vineyard.editoraPRO.app.ui.components.PillTone
 import com.vineyard.editoraPRO.app.ui.components.StatusPill
+import com.vineyard.editoraPRO.app.ui.components.TtsVoiceAndEmotionCard
+import com.vineyard.editoraPRO.app.ui.components.TtsVoicesLibraryCard
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccent
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBg
@@ -121,8 +129,27 @@ fun SettingsScreen(
     onToggleApiKeysExpanded: () -> Unit = {},
     onUpdateCustomSlotProfile: (CustomVisionModelType, CustomVisionSlotProfile) -> Unit = { _, _ -> },
     onTestCustomModel: (CustomVisionModelType) -> Unit = {},
+    onSelectTtsModel: (String) -> Unit = {},
+    onSelectDefaultTtsVoice: (String) -> Unit = {},
+    onUpdateDefaultTtsStyle: (String) -> Unit = {},
+    onInsertTtsExpressionTag: (String) -> Unit = {},
+    onSelectTtsLanguage: (String) -> Unit = {},
+    onSelectTtsEncoding: (String) -> Unit = {},
+    onUpdateTtsTemperature: (Float) -> Unit = {},
+    onToggleSendTtsTemperature: (Boolean) -> Unit = {},
+    onToggleTtsVoicesExpanded: () -> Unit = {},
+    onToggleTtsConfigExpanded: () -> Unit = {},
+    onUpdateTtsVoiceSearchQuery: (String) -> Unit = {},
+    onSelectTtsVoiceTypeFilter: (VoiceTypeFilter) -> Unit = {},
+    onFetchLiveTtsVoices: () -> Unit = {},
+    onPreviewTtsVoice: (TtsVoice) -> Unit = {},
+    onStopTtsVoicePreview: () -> Unit = {},
+    onRequestDeleteTtsVoice: (TtsVoice) -> Unit = {},
+    onDismissDeleteTtsVoice: () -> Unit = {},
+    onConfirmDeleteTtsVoice: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var apiKeyInput by remember { mutableStateOf("") }
     val nextKeyIdx = remember(state.apiKeys, state.cycleIdx) {
         if (state.apiKeys.isEmpty()) -1
@@ -367,7 +394,7 @@ fun SettingsScreen(
 
             2 -> {
                 if (modelsSubPage == 1) {
-                    // Page 2A: Live Server Models (+ Thinking Level)
+                    // Page 2A: Live Server Models (+ Thinking Level) + Segregated TTS Models + Collapsible Voices & Config
                     EditoraCard {
                         CardStepHeader(
                             stepNumber = null,
@@ -551,6 +578,125 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    // Segregated Dedicated TTS Models Dropdown Card
+                    val availableTtsModels = remember(state.ttsModels) {
+                        state.ttsModels.ifEmpty { TtsCatalog.DEFAULT_MODELS }
+                    }
+                    val activeTtsId = state.selectedTtsModel.removePrefix("models/")
+                        .ifBlank { TtsCatalog.DEFAULT_TTS_MODEL }
+                    val selectedTtsInfo = availableTtsModels.firstOrNull {
+                        it.name.removePrefix("models/") == activeTtsId
+                    }
+                    EditoraCard {
+                        CardStepHeader(
+                            stepNumber = null,
+                            title = "TTS Models (Dedicated Speech)",
+                            pillText = "${availableTtsModels.size} TTS",
+                            pillTone = if (state.hasAiStudioKey) PillTone.READY else PillTone.NEUTRAL,
+                            pillTag = "tts_model_count_badge"
+                        )
+                        Text(
+                            text = "Dedicated Gemini TTS models segregated from live AI Studio models. Cycles through your AI Studio keys automatically whenever a prompt or script uses TTS.",
+                            color = EditoraTextMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
+                        )
+
+                        EditoraDropdown(
+                            selectedLabel = activeTtsId,
+                            options = availableTtsModels.map {
+                                val clean = it.name.removePrefix("models/")
+                                clean to if (it.displayName.isNotBlank()) "$clean (${it.displayName})" else clean
+                            },
+                            onSelect = onSelectTtsModel,
+                            enabled = availableTtsModels.isNotEmpty(),
+                            testTag = "tts_model_select"
+                        )
+
+                        val (ttsRateRule, ttsKnownRate) = ModelPricingCatalog.resolveRule(
+                            activeTtsId,
+                            state.customPricingOverrides
+                        )
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = EditoraTerminalBg,
+                            border = BorderStroke(1.dp, EditoraBorder)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                if (!selectedTtsInfo?.displayName.isNullOrBlank()) {
+                                    Text(
+                                        text = selectedTtsInfo!!.displayName,
+                                        color = EditoraTextPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Text(
+                                    text = if (isLegacyPreviewModel(activeTtsId)) {
+                                        "Schema: Legacy preview (prebuiltVoiceConfig)"
+                                    } else {
+                                        "Schema: Gemini Dedicated TTS (voice)"
+                                    },
+                                    style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
+                                    color = EditoraAccentCyan
+                                )
+                                Text(
+                                    text = if (ttsKnownRate) {
+                                        "Rate: ${ModelPricingCatalog.formatUsd(ttsRateRule.inputPer1M)}/1M in • ${ModelPricingCatalog.formatUsd(ttsRateRule.outputPer1M)}/1M out"
+                                    } else {
+                                        "Rate: Unlisted (edit in 3. Pricing)"
+                                    },
+                                    style = EditoraMonoStyle.copy(fontSize = 10.5.sp),
+                                    color = EditoraSuccessGreen
+                                )
+                            }
+                        }
+                    }
+
+                    // Collapsible TTS Voice Library (minimizable like Gemini API Keys)
+                    TtsVoicesLibraryCard(
+                        state = state,
+                        onToggleExpanded = onToggleTtsVoicesExpanded,
+                        onFetchLiveVoices = onFetchLiveTtsVoices,
+                        onSearchQueryChanged = onUpdateTtsVoiceSearchQuery,
+                        onSelectFilter = onSelectTtsVoiceTypeFilter,
+                        onSelectDefaultVoice = onSelectDefaultTtsVoice,
+                        onPreviewVoice = { voice ->
+                            if (state.previewingVoiceId == voice.id) {
+                                onStopTtsVoicePreview()
+                            } else {
+                                onPreviewTtsVoice(voice)
+                            }
+                        },
+                        onRequestDeleteVoice = onRequestDeleteTtsVoice,
+                        onDismissDeleteVoice = onDismissDeleteTtsVoice,
+                        onConfirmDeleteVoice = onConfirmDeleteTtsVoice,
+                        onShowToast = { msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    )
+
+                    // Collapsible Default Voice Character, Emotion/Style & Audio Config
+                    TtsVoiceAndEmotionCard(
+                        state = state,
+                        isExpanded = state.isTtsConfigExpanded,
+                        showFullAudioConfig = true,
+                        onToggleExpanded = onToggleTtsConfigExpanded,
+                        onSelectDefaultVoice = onSelectDefaultTtsVoice,
+                        onUpdateDefaultStyle = onUpdateDefaultTtsStyle,
+                        onInsertExpressionTag = onInsertTtsExpressionTag,
+                        onSelectLanguage = onSelectTtsLanguage,
+                        onSelectEncoding = onSelectTtsEncoding,
+                        onUpdateTemperature = onUpdateTtsTemperature,
+                        onToggleSendTemperature = onToggleSendTtsTemperature
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
