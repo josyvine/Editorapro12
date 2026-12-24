@@ -72,6 +72,8 @@ fun ExternalScriptCard(
     refName: String,
     hasTrackingData: Boolean = false,
     trackingSummaryText: String = "",
+    hasTtsKey: Boolean = false,
+    ttsSummaryText: String = "",
     isQrGenerationEnabled: Boolean = true,
     onToggleQrGenerationEnabled: () -> Unit = {},
     onOpenQrGallery: () -> Unit = {},
@@ -149,7 +151,7 @@ fun ExternalScriptCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = "1. Copy Prompt Pack (includes app runtime SDK, dynamic MediaPipe/EdgeSAM rules & aligned clip names).\n" +
+                    text = "1. Copy Prompt Pack (includes app runtime SDK, dynamic MediaPipe/EdgeSAM rules, aligned clip names & TTS voice/emotion template).\n" +
                         "2. Generate script in Google AI Studio Web with your video/media.\n" +
                         "3. Upload Ref Video in Step 1 ONLY if you want its audio; otherwise skip Step 1, paste/upload script below & Run Offline.",
                     color = EditoraTextMuted,
@@ -186,6 +188,29 @@ fun ExternalScriptCard(
                         StatusPill(
                             text = if (hasTrackingData) "Tracking: Included" else "Tracking: Excluded",
                             tone = if (hasTrackingData) PillTone.READY else PillTone.NEUTRAL
+                        )
+                    }
+                }
+                if (ttsSummaryText.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = ttsSummaryText,
+                            color = if (hasTtsKey) EditoraAccentCyan else EditoraTextMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatusPill(
+                            text = if (hasTtsKey) "TTS: Key Ready" else "TTS: Template Only",
+                            tone = if (hasTtsKey) PillTone.READY else PillTone.NEUTRAL
                         )
                     }
                 }
