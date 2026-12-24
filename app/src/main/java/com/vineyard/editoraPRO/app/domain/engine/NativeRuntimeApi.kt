@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import com.vineyard.editoraPRO.app.data.model.ClipAsset
 import com.vineyard.editoraPRO.app.data.model.DetectedBox
 import com.vineyard.editoraPRO.app.data.model.PcmAudioBuffer
+import com.vineyard.editoraPRO.app.data.model.TtsCatalog
+import com.vineyard.editoraPRO.app.data.model.TtsVoice
 import com.vineyard.editoraPRO.app.domain.vision.MaskResult
 import com.vineyard.editoraPRO.app.domain.vision.SamPromptOptions
 
@@ -13,7 +15,8 @@ enum class ScriptAudioOrigin {
     TIMELINE_MIX,
     TRIMMED_REF,
     TRIMMED_CUSTOM,
-    CLIP_OR_SYNTH
+    CLIP_OR_SYNTH,
+    TTS
 }
 
 data class AudioTimelineSegment(
@@ -28,9 +31,42 @@ data class AudioTimelineSegment(
     val buffer: PcmAudioBuffer? = null
 )
 
+data class TtsTurnSpec(
+    val speaker: String = "Speaker 1",
+    val voice: String = "",
+    val style: String = "",
+    val text: String = ""
+)
+
+data class TtsRequest(
+    val text: String = "",
+    val voice: String = "",
+    val style: String = "",
+    val speaker: String = "",
+    val turns: List<TtsTurnSpec> = emptyList(),
+    val language: String = "",
+    val model: String = "",
+    val encoding: String = "",
+    val temperature: Float? = null,
+    val sendTemperature: Boolean? = null
+)
+
+data class TtsRuntimeConfig(
+    val available: Boolean = false,
+    val defaultModel: String = TtsCatalog.DEFAULT_TTS_MODEL,
+    val defaultVoiceId: String = TtsCatalog.DEFAULT_VOICE_ID,
+    val defaultVoiceName: String = TtsCatalog.DEFAULT_VOICE_ID,
+    val defaultStyle: String = "",
+    val languageCode: String = "",
+    val encoding: String = "LINEAR16",
+    val temperature: Float = 1.0f,
+    val sendTemperature: Boolean = false,
+    val availableVoices: List<TtsVoice> = emptyList()
+)
+
 /**
  * Raw host primitives contract exposed to the QuickJS JavaScript runtime.
- * All media, canvas, shader, vision, and audio methods are 100% dynamic and resolve on the fly.
+ * All media, canvas, shader, vision, audio, and TTS methods are 100% dynamic and resolve on the fly.
  */
 interface NativeRuntimeApi {
     fun getCanvas(key: String, width: Int, height: Int): String
@@ -69,4 +105,7 @@ interface NativeRuntimeApi {
     // ---- Dynamic Duration & Multi-Source Audio Timeline APIs ----
     fun setDuration(durationSec: Float)
     suspend fun setAudioTimeline(segments: List<AudioTimelineSegment>)
+
+    // ---- On-The-Fly Gemini Dedicated TTS API ----
+    suspend fun generateTts(request: TtsRequest): Pair<String, PcmAudioBuffer>?
 }
