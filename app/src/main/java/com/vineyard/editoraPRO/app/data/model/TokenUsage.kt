@@ -7,7 +7,8 @@ enum class UsageStage(val label: String) {
     REFERENCE_ANALYSIS("Reference Analysis (Stage 1)"),
     EDIT_GENERATION("Edit Generation (Stage 2)"),
     TECHNICAL_FIX("Technical Auto-Fix"),
-    VISUAL_QA("Visual QA / Auto-Fix")
+    VISUAL_QA("Visual QA / Auto-Fix"),
+    TTS_GENERATION("TTS Speech Synthesis")
 }
 
 @Serializable
