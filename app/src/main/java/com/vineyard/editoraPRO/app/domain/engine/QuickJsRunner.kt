@@ -11,6 +11,7 @@ import com.vineyard.editoraPRO.app.data.model.DetectedBox
 import com.vineyard.editoraPRO.app.data.model.EditPlanSegment
 import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
 import com.vineyard.editoraPRO.app.data.model.PcmAudioBuffer
+import com.vineyard.editoraPRO.app.data.model.TtsCatalog
 import com.vineyard.editoraPRO.app.domain.media.BeatDetector
 import com.vineyard.editoraPRO.app.domain.media.FrameExtractor
 import com.vineyard.editoraPRO.app.domain.media.FramePixelStats
@@ -57,7 +58,8 @@ data class RawMaskSourceSnapshot(
 /**
  * Native JavaScript Execution Bridge powered by QuickJS (io.github.dokar3:quickjs-kt-android).
  * Hosts Canvas2D buffers, OpenGL ES 3.0 shaders, MediaPipe + EdgeSAM segmentation, clip media frames,
- * and on-the-fly unlimited-duration audio extraction/trimming across clips, reference video, and custom audio.
+ * on-the-fly Gemini Dedicated TTS synthesis, and unlimited-duration audio extraction/trimming across
+ * clips, reference video, and custom audio.
  */
 class QuickJsRunner(
     private val smartSegmenter: SmartSegmenter,
@@ -89,6 +91,7 @@ class QuickJsRunner(
     private val loggedSeqFallbackClips = ConcurrentHashMap.newKeySet<Int>()
     private val clipSeekTimes = ConcurrentHashMap<Int, Float>()
     private val surfaceIsImage = ConcurrentHashMap<String, Boolean>()
+    private val ttsAudioCache = ConcurrentHashMap<String, PcmAudioBuffer>()
     private val frameRingKeys = ArrayDeque<String>()
     private val frameRingLock = Any()
     private val seqReaderLock = Any()
@@ -138,6 +141,12 @@ class QuickJsRunner(
     private var customAudioBeatsMeta: List<Double> = emptyList()
 
     @Volatile
+    private var ttsRuntimeConfig: TtsRuntimeConfig = TtsRuntimeConfig()
+
+    @Volatile
+    private var ttsSynthesisHandler: (suspend (TtsRequest) -> Pair<String, PcmAudioBuffer>)? = null
+
+    @Volatile
     private var isExportMode: Boolean = false
 
     @Volatile
@@ -177,6 +186,18 @@ class QuickJsRunner(
 
     fun setActiveMaskPins(pins: List<MaskCorrectionPin>) {
         activeMaskPins = pins.toList()
+    }
+
+    fun setTtsRuntimeConfig(config: TtsRuntimeConfig) {
+        ttsRuntimeConfig = config
+    }
+
+    fun setTtsSynthesisHandler(handler: (suspend (TtsRequest) -> Pair<String, PcmAudioBuffer>)?) {
+        ttsSynthesisHandler = handler
+    }
+
+    fun clearTtsCache() {
+        ttsAudioCache.clear()
     }
 
     fun setReferenceAudioSource(file: File?, buffer: PcmAudioBuffer?) {
@@ -596,6 +617,7 @@ class QuickJsRunner(
                 val srcBuf = when {
                     baseTag == "ref" -> refAudioBuffer
                     baseTag == "custom" -> customAudioBuffer
+                    baseTag.startsWith("tts:") -> ttsAudioCache[baseTag.removePrefix("tts:")]
                     baseTag.startsWith("clip:") -> baseTag.removePrefix("clip:").toIntOrNull()?.let { clipsList.getOrNull(it)?.audioBuffer }
                     else -> null
                 }
@@ -613,6 +635,7 @@ class QuickJsRunner(
                         scriptAudioOrigin = when {
                             baseTag == "ref" -> ScriptAudioOrigin.TRIMMED_REF
                             baseTag == "custom" -> ScriptAudioOrigin.TRIMMED_CUSTOM
+                            baseTag.startsWith("tts:") -> ScriptAudioOrigin.TTS
                             else -> ScriptAudioOrigin.CLIP_OR_SYNTH
                         }
                     }
@@ -632,6 +655,7 @@ class QuickJsRunner(
                 scriptAudioOrigin = when {
                     originTag == "ref" || originTag.startsWith("ref@") -> ScriptAudioOrigin.TRIMMED_REF
                     originTag == "custom" || originTag.startsWith("custom@") -> ScriptAudioOrigin.TRIMMED_CUSTOM
+                    originTag.startsWith("tts:") -> ScriptAudioOrigin.TTS
                     else -> ScriptAudioOrigin.CLIP_OR_SYNTH
                 }
                 null
@@ -706,6 +730,12 @@ class QuickJsRunner(
                 val hardEdge = (args.getOrNull(5) as? Boolean) ?: false
                 val threshold = num(args, 6, 0.5f)
                 segmentSam(str(args, 0), num(args, 1, 2f).toInt(), num(args, 2, 2f).toInt(), promptOpts, feather, hardEdge, threshold)
+            }
+            asyncFunction("generateTts") { args ->
+                val req = parseTtsRequest(args.getOrNull(0))
+                val pair = generateTts(req)
+                    ?: throw IllegalStateException("TTS synthesis failed or is unavailable.")
+                audioBufferToJsMap(pair.second, null, "tts:${pair.first}")
             }
             asyncFunction("extractAudioRange") { args ->
                 val rawHandle = str(args, 0)
@@ -880,6 +910,9 @@ class QuickJsRunner(
             val customDur = customAudioBuffer?.durationSec ?: customAudioDurationSecMeta
             val customBeatsJson = json.encodeToString(customAudioBeatsMeta)
 
+            val ttsCfg = ttsRuntimeConfig
+            val ttsTagsJson = json.encodeToString(TtsCatalog.EXPRESSION_TAGS.map { it.tag })
+
             val clipObjsJs = clips.mapIndexed { idx, c ->
                 """{
                   clipIndex: $idx,
@@ -921,6 +954,16 @@ class QuickJsRunner(
                     name: ${json.encodeToString(customAudioNameMeta)},
                     duration: $customDur,
                     beats: $customBeatsJson
+                  };
+                  globalThis.__ttsInfo = {
+                    available: ${ttsCfg.available},
+                    defaultModel: ${json.encodeToString(ttsCfg.defaultModel)},
+                    defaultVoice: ${json.encodeToString(ttsCfg.defaultVoiceId)},
+                    defaultVoiceName: ${json.encodeToString(ttsCfg.defaultVoiceName)},
+                    defaultStyle: ${json.encodeToString(ttsCfg.defaultStyle)},
+                    languageCode: ${json.encodeToString(ttsCfg.languageCode)},
+                    encoding: ${json.encodeToString(ttsCfg.encoding)},
+                    expressionTags: $ttsTagsJson
                   };
                 })();
                 """.trimIndent()
@@ -978,6 +1021,7 @@ class QuickJsRunner(
             __mainCtx.extractCustomAudio = __rt.extractCustomAudio;
             __mainCtx.extractCustomAudioRange = __rt.extractCustomAudioRange;
             __mainCtx.sliceAudioBuffer = __rt.sliceAudioBuffer;
+            __mainCtx.generateTts = __rt.generateTts;
             globalThis.__mainCtxObj = __mainCtx;
 
             const __fnStr = exported.renderFrame.toString();
@@ -1715,6 +1759,14 @@ class QuickJsRunner(
         }
     }
 
+    override suspend fun generateTts(request: TtsRequest): Pair<String, PcmAudioBuffer>? {
+        val handler = ttsSynthesisHandler
+            ?: throw IllegalStateException("TTS synthesis engine is not initialized.")
+        val result = handler(request)
+        ttsAudioCache[result.first] = result.second
+        return result
+    }
+
     override fun extractAudio(clipIndex: Int): PcmAudioBuffer? = clipsList.getOrNull(clipIndex)?.audioBuffer
 
     override suspend fun extractAudioRange(clipIndex: Int, startSec: Float, endSec: Float): PcmAudioBuffer? {
@@ -1814,6 +1866,7 @@ class QuickJsRunner(
         var usesCustom = false
         var usesClip = false
         var usesBuffer = false
+        var usesTts = false
 
         val resolvedChunks = withContext(Dispatchers.IO) {
             val outList = mutableListOf<ResolvedTimelineChunk>()
@@ -1842,6 +1895,17 @@ class QuickJsRunner(
                     baseTag == "custom" || baseTag == "music" -> {
                         usesCustom = true
                         extractCustomAudioRange(absIn, absOut)
+                    }
+                    baseTag.startsWith("tts:") -> {
+                        usesTts = true
+                        val cacheKey = baseTag.removePrefix("tts:")
+                        val b = ttsAudioCache[cacheKey]
+                        if (b != null) {
+                            val safeEnd = if (absOut < 0f) b.durationSec else absOut.coerceAtMost(b.durationSec)
+                            if (safeEnd > absIn) b.slice(absIn, safeEnd) else null
+                        } else {
+                            null
+                        }
                     }
                     baseTag == "buffer" && seg.buffer != null -> {
                         usesBuffer = true
@@ -1954,11 +2018,13 @@ class QuickJsRunner(
 
         aiGeneratedAudioBuffer = mixedResult
         scriptAudioOrigin = when {
-            resolvedChunks.size == 1 && usesRef && !usesCustom && !usesClip && !usesBuffer ->
+            resolvedChunks.size == 1 && usesTts && !usesRef && !usesCustom && !usesClip && !usesBuffer ->
+                ScriptAudioOrigin.TTS
+            resolvedChunks.size == 1 && usesRef && !usesCustom && !usesClip && !usesBuffer && !usesTts ->
                 ScriptAudioOrigin.TRIMMED_REF
-            resolvedChunks.size == 1 && usesCustom && !usesRef && !usesClip && !usesBuffer ->
+            resolvedChunks.size == 1 && usesCustom && !usesRef && !usesClip && !usesBuffer && !usesTts ->
                 ScriptAudioOrigin.TRIMMED_CUSTOM
-            usesRef || usesCustom || resolvedChunks.size > 1 ->
+            usesRef || usesCustom || usesTts || resolvedChunks.size > 1 ->
                 ScriptAudioOrigin.TIMELINE_MIX
             else ->
                 ScriptAudioOrigin.CLIP_OR_SYNTH
@@ -2029,6 +2095,35 @@ class QuickJsRunner(
         }
     }
 
+    private fun parseTtsRequest(raw: Any?): TtsRequest {
+        if (raw is String) return TtsRequest(text = raw)
+        val map = raw as? Map<*, *> ?: return TtsRequest()
+        val rawTurns = map["turns"] as? List<*>
+        val turns = rawTurns?.mapNotNull { item ->
+            val tm = item as? Map<*, *> ?: return@mapNotNull null
+            TtsTurnSpec(
+                speaker = tm["speaker"]?.toString().orEmpty().ifBlank { "Speaker 1" },
+                voice = tm["voice"]?.toString().orEmpty(),
+                style = tm["style"]?.toString().orEmpty(),
+                text = tm["text"]?.toString().orEmpty()
+            )
+        } ?: emptyList()
+        val tempVal = (map["temperature"] as? Number)?.toFloat()
+        val sendTempVal = map["sendTemperature"] as? Boolean
+        return TtsRequest(
+            text = map["text"]?.toString().orEmpty(),
+            voice = map["voice"]?.toString().orEmpty(),
+            style = map["style"]?.toString().orEmpty(),
+            speaker = map["speaker"]?.toString().orEmpty(),
+            turns = turns,
+            language = map["language"]?.toString().orEmpty(),
+            model = map["model"]?.toString().orEmpty(),
+            encoding = map["encoding"]?.toString().orEmpty(),
+            temperature = tempVal,
+            sendTemperature = sendTempVal
+        )
+    }
+
     private fun parsePromptOpts(raw: Any?): SamPromptOptions {
         val map = raw as? Map<*, *> ?: return SamPromptOptions()
         val rawBoxes = map["boxes"] as? List<*>
@@ -2083,6 +2178,7 @@ class QuickJsRunner(
     fun release() {
         pendingAsyncEvals.values.forEach { it.cancel() }
         pendingAsyncEvals.clear()
+        ttsAudioCache.clear()
         clearRawMaskSource()
         releaseSequentialReaders()
         jsExecutor.execute {
