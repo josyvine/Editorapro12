@@ -77,6 +77,7 @@ import com.vineyard.editoraPRO.app.ui.components.EditoraTextField
 import com.vineyard.editoraPRO.app.ui.components.LiveProcessMonitor
 import com.vineyard.editoraPRO.app.ui.components.PillTone
 import com.vineyard.editoraPRO.app.ui.components.StatusPill
+import com.vineyard.editoraPRO.app.ui.components.TtsVoiceAndEmotionCard
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccent
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentIndigo
@@ -126,6 +127,11 @@ fun Step2MediaPromptPane(
     onImportQrFromImage: (Uri) -> Unit = {},
     onImportQrsFromImages: (List<Uri>) -> Unit = { uris -> uris.forEach(onImportQrFromImage) },
     onOpenClipTrimmer: (Int) -> Unit = {},
+    onToggleTtsPromptOptionsExpanded: () -> Unit = {},
+    onSelectDefaultTtsVoice: (String) -> Unit = {},
+    onUpdateDefaultTtsStyle: (String) -> Unit = {},
+    onInsertTtsExpressionTag: (String) -> Unit = {},
+    onOpenTtsSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -552,7 +558,7 @@ fun Step2MediaPromptPane(
                 )
             }
         } else {
-            // Sub-Page 2: Collapsible Options & AI Prompt + Build Edit + Live Monitor
+            // Sub-Page 2: Collapsible Options & AI Prompt + Optional TTS Voice/Emotion + No-API Mode + Build Edit
             EditoraCard {
                 CardStepHeader(
                     stepNumber = "2",
@@ -805,6 +811,19 @@ fun Step2MediaPromptPane(
                 }
             }
 
+            if (state.outputMode != OutputMode.IMAGE) {
+                TtsVoiceAndEmotionCard(
+                    state = state,
+                    isExpanded = state.isTtsPromptOptionsExpanded,
+                    showFullAudioConfig = false,
+                    onToggleExpanded = onToggleTtsPromptOptionsExpanded,
+                    onSelectDefaultVoice = onSelectDefaultTtsVoice,
+                    onUpdateDefaultStyle = onUpdateDefaultTtsStyle,
+                    onInsertExpressionTag = onInsertTtsExpressionTag,
+                    onOpenFullVoiceLibrary = onOpenTtsSettings
+                )
+            }
+
             ExternalScriptCard(
                 scriptText = state.externalScriptInput,
                 isBusy = isRunning,
@@ -812,6 +831,8 @@ fun Step2MediaPromptPane(
                 refName = state.refName,
                 hasTrackingData = state.includeTrackingInPrompts && hasAnyTracking,
                 trackingSummaryText = buildTrackingBadgeText(state),
+                hasTtsKey = state.hasAiStudioKey,
+                ttsSummaryText = buildTtsBadgeText(state),
                 isQrGenerationEnabled = state.isQrGenerationEnabled,
                 onToggleQrGenerationEnabled = onToggleQrGenerationEnabled,
                 onOpenQrGallery = onOpenQrGallery,
@@ -844,6 +865,17 @@ fun Step2MediaPromptPane(
                 )
             }
         }
+    }
+}
+
+private fun buildTtsBadgeText(state: AppState): String {
+    if (state.outputMode == OutputMode.IMAGE) return ""
+    val voice = state.selectedDefaultTtsVoiceName
+    val style = state.defaultTtsStyle.trim()
+    return if (style.isNotBlank()) {
+        "TTS: $voice • \"${style.take(26)}\""
+    } else {
+        "TTS Default: $voice"
     }
 }
 
