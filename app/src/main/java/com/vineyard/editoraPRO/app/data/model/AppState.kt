@@ -3,6 +3,7 @@ package com.vineyard.editoraPRO.app.data.model
 import android.graphics.Bitmap
 import android.net.Uri
 import java.io.File
+import java.util.Locale
 
 enum class MainTab {
     STUDIO,
@@ -62,6 +63,27 @@ data class AppState(
     val isFetchingModels: Boolean = false,
     val exportFps: Int = 30,
     val maxCanvasEdge: Int = 1080,
+
+    // Gemini Dedicated TTS (Segregated Models, Collapsible Voice Library & Defaults)
+    val ttsModels: List<GeminiModelInfo> = emptyList(),
+    val selectedTtsModel: String = TtsCatalog.DEFAULT_TTS_MODEL,
+    val ttsVoices: List<TtsVoice> = TtsCatalog.defaultVoicesSorted(),
+    val selectedDefaultTtsVoiceId: String = TtsCatalog.DEFAULT_VOICE_ID,
+    val defaultTtsStyle: String = "",
+    val ttsLanguageCode: String = "",
+    val ttsAudioEncoding: String = "LINEAR16",
+    val ttsTemperature: Float = 1.0f,
+    val ttsSendTemperature: Boolean = false,
+    val isTtsVoicesExpanded: Boolean = false,
+    val isTtsConfigExpanded: Boolean = false,
+    val isTtsPromptOptionsExpanded: Boolean = false,
+    val isFetchingTtsVoices: Boolean = false,
+    val ttsVoiceSearchQuery: String = "",
+    val ttsVoiceTypeFilter: VoiceTypeFilter = VoiceTypeFilter.ALL,
+    val previewingVoiceId: String? = null,
+    val ttsVoicePendingDelete: TtsVoice? = null,
+    val ttsStatusMessage: String? = null,
+    val hasAiStudioKey: Boolean = false,
 
     // Custom On-Demand Vision Models (Dual Slots)
     val customPhotoModelInfo: CustomVisionModelInfo? = null,
@@ -207,4 +229,24 @@ data class AppState(
 ) {
     val editCostSummary: EditCostSummary
         get() = EditCostSummary.fromRecords(usageRecords)
+
+    val selectedDefaultTtsVoiceName: String
+        get() = TtsCatalog.formatVoiceName(selectedDefaultTtsVoiceId, ttsVoices)
+
+    val filteredTtsVoices: List<TtsVoice>
+        get() {
+            val q = ttsVoiceSearchQuery.trim().lowercase(Locale.US)
+            return ttsVoices.filter { voice ->
+                val typeOk = when (ttsVoiceTypeFilter) {
+                    VoiceTypeFilter.ALL -> true
+                    VoiceTypeFilter.PREBUILT -> voice.type == VoiceType.PREBUILT
+                    VoiceTypeFilter.CUSTOM -> voice.type == VoiceType.CUSTOM
+                }
+                if (!typeOk) return@filter false
+                if (q.isEmpty()) return@filter true
+                voice.name.lowercase(Locale.US).contains(q) ||
+                    voice.id.lowercase(Locale.US).contains(q) ||
+                    voice.description.lowercase(Locale.US).contains(q)
+            }
+        }
 }
