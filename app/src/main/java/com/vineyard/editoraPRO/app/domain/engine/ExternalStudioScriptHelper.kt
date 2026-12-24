@@ -43,7 +43,8 @@ object ExternalStudioScriptHelper {
         userClipTracking: List<ClipTrackingReport> = emptyList(),
         outputMode: OutputMode = OutputMode.VIDEO,
         imageFormat: ImageExportFormat = ImageExportFormat.PNG,
-        includeQrInstructions: Boolean = false
+        includeQrInstructions: Boolean = false,
+        ttsConfig: TtsRuntimeConfig = TtsRuntimeConfig()
     ): String {
         val clipManifest = if (clips.isEmpty()) {
             listOf(
@@ -124,6 +125,12 @@ object ExternalStudioScriptHelper {
                 "  * Use this for: multi-clip audio switching (e.g. Preview 1 uses Reference Music -> stops music -> Preview 2 & 3 play clip audio), muting particular timeline windows (`gain: 0` or gap), ducking music volume (`gain: 0.2` under voice), trimming audio from any source `[inSec..outSec]`, or muting all audio (`await runtime.setAudioTimeline([])`).",
                 "- AUDIO PRIORITY & PLAYBACK RULES:"
             ) + priorityRules).joinToString("\n")
+        }
+
+        val ttsDirectiveLines = if (outputMode == OutputMode.IMAGE) {
+            emptyList()
+        } else {
+            listOf("", GeminiPrompts.buildTtsPromptDirective(ttsConfig = ttsConfig, includeTemplate = true))
         }
 
         val hasTracking = refTracking != null || userClipTracking.isNotEmpty()
@@ -219,7 +226,8 @@ object ExternalStudioScriptHelper {
             audioBlock
         ) + imageModeBlock + trackingLines + listOf(
             "",
-            GeminiPrompts.RUNTIME_DOC_STRING,
+            GeminiPrompts.RUNTIME_DOC_STRING
+        ) + ttsDirectiveLines + listOf(
             "",
             GeminiPrompts.ENGINE_SELECTION_RULES,
             "",
