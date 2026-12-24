@@ -1,9 +1,13 @@
 package com.vineyard.editoraPRO.app.data.remote
 
+import com.vineyard.editoraPRO.app.data.model.TtsCatalog
+import com.vineyard.editoraPRO.app.data.model.VoiceType
+import com.vineyard.editoraPRO.app.domain.engine.TtsRuntimeConfig
+
 /**
  * Exact prompt engineering contracts, RUNTIME_DOC_STRING, 5-model Engine Selection Rules,
- * and QR Code User Setup Instruction Contracts uniting Instruction Set 1, Instruction Set 3,
- * and the reference web architecture.
+ * QR Code User Setup Instruction Contracts, and Conditional Dedicated TTS Directives uniting
+ * Instruction Set 1, Instruction Set 3, and the reference web architecture.
  */
 object GeminiPrompts {
 
@@ -16,6 +20,7 @@ object GeminiPrompts {
         "- clips metadata in init(clips) & renderFrame(..., clips): array of { clipIndex, isImage, name, duration, durationSec, width, height, hasAudio, audioDuration }.",
         "- runtime.refInfo (read-only Step 1 Reference Video telemetry in init & renderFrame): { loaded, hasAudio, duration, audioDuration, width, height, beats, sceneCuts }. ALWAYS inspect `runtime.refInfo` dynamically instead of hardcoding reference lengths or beat timestamps!",
         "- runtime.customAudioInfo (read-only Step 2A Custom Attached Audio telemetry): { loaded, name, duration, beats }. ALWAYS inspect `runtime.customAudioInfo` dynamically when custom audio is attached!",
+        "- runtime.ttsInfo (read-only Gemini Dedicated TTS config): { available, defaultModel, defaultVoice, defaultVoiceName, defaultStyle, languageCode, encoding, expressionTags }. Inspect dynamically whenever the user requests speech, narration, storytelling, dialogue, or voiceover.",
         "- runtime.setDuration(seconds) -> dynamically sets/overrides the final video timeline duration inside `init(clips)` on the fly! Use this so scripts adapt automatically to any Reference Audio (`runtime.refInfo.audioDuration`), Custom Audio (`runtime.customAudioInfo.duration`), slowed clip, or trimmed multi-clip sum instead of locking to static JSON numbers.",
         "- runtime.getCanvas(key, w, h) -> returns reusable offscreen canvas of size w x h (ALWAYS perform masking/tinting/`source-in` compositing on an isolated offscreen canvas — NEVER run `source-in`/`destination-in` directly on main `ctx` after drawing background!).",
         "- await runtime.getFrame(mediaEl, timeSec) -> works for BOTH videos AND images! ALWAYS use `getFrame` to fetch readable frame snapshots before drawing or segmenting. (`await runtime.seekClip(mediaEl, timeSec)` seeks video as well, though `getFrame` is preferred.)",
@@ -29,13 +34,14 @@ object GeminiPrompts {
         "- await runtime.getSamMask(mediaEl, w, h, promptOpts={}) -> promptOpts = { boxes: [[x,y,w,h], ...], points: [{x,y,label:1|0}, ...] } (omit or pass {} for native zero-click auto-detection + auto-center click on the dominant foreground subject; do NOT hardcode arbitrary points). Returns { width, height, data: Float32Array } (0.0..1.0).",
         "- await runtime.segmentSam(mediaEl, w, h, promptOpts={}, featherOrOpts=0.45) -> transparent HD RGBA cutout canvas of prompted or auto-detected subject! Automatically routes through Custom Slot 2 (Video Tracking) for videos if loaded, Custom Slot 1 (Universal Cutout) for still photos and video fallback, or Built-in EdgeSAM when both slots are empty. Always reuse a single consistent (w, h) per clip (e.g. `Math.min(width, 720)`) so native MaskCacheManager caching is instantaneous!",
         "- runtime.chromaKey(mediaEl, w, h, targetRGB=[0,200,0], tolerance=90, feather=35) -> chroma-key cutout canvas.",
-        "- await runtime.setAudioTimeline(segments) -> NATIVE MULTI-SOURCE AUDIO SEQUENCER & MIXER (prefer this for all multi-clip switching, trimming, muting, or ducking!). Each entry in `segments`: `{ source: 'ref' | 'custom' | clips[idx] | audioBuffer, inSec: 0, outSec: -1, atSec: 0, gain: 1.0, fadeInSec: 0, fadeOutSec: 0, speed: 1.0 }`. Supports unlimited durations, placing Reference/Custom audio on any clip or timeline position (`atSec`), stopping/switching to individual clip original audio, overlapping ducking (`gain: 0.2` under voice), muting timeline windows (leave a gap or set `gain: 0`), or muting everything (`await runtime.setAudioTimeline([])`).",
+        "- await runtime.generateTts(textOrConfig, options={}) -> ON-THE-FLY GEMINI DEDICATED TTS (ONLY call when the user asks for TTS, narration, voiceover, storytelling, dialogue, or character speech!). Returns a standard tagged `AudioBuffer` ({ sampleRate, numberOfChannels, length, duration, slice(), getChannelData() }) cached natively by SHA-256 across scrubs, proxy & export. Call inside `init(clips)` (never per frame in `renderFrame`). Single-speaker: `await runtime.generateTts(\"<chuckle> Look at that view!\", { voice: \"Kore\", style: \"warm storyteller\", language: \"en-US\" })`. Multi-speaker: `await runtime.generateTts({ turns: [{ speaker: \"Maya\", voice: \"Kore\", style: \"warm\", text: \"...\" }, { speaker: \"Dev\", voice: \"Puck\", style: \"excited\", text: \"...\" }], language: \"\" })`. Omit `voice`/`style`/`language` to honor the user's configured app defaults automatically. Plug returned buffer directly into `await runtime.setAudioTimeline(...)` (at ANY `atSec` / trimmed `inSec`/`outSec` / ducked `gain` / faded `fadeInSec`/`fadeOutSec` / `speed`) or `runtime.setAudioBuffer(vo)`.",
+        "- await runtime.setAudioTimeline(segments) -> NATIVE MULTI-SOURCE AUDIO SEQUENCER & MIXER (prefer this for all multi-clip switching, trimming, muting, TTS placement, or ducking!). Each entry in `segments`: `{ source: 'ref' | 'custom' | clips[idx] | audioBuffer, inSec: 0, outSec: -1, atSec: 0, gain: 1.0, fadeInSec: 0, fadeOutSec: 0, speed: 1.0 }`. Supports unlimited durations, placing Reference/Custom/TTS audio on any clip or timeline position (`atSec`), stopping/switching to individual clip original audio, overlapping ducking (`gain: 0.2` under voice), muting timeline windows (leave a gap or set `gain: 0`), or muting everything (`await runtime.setAudioTimeline([])`).",
         "- Range & single-buffer audio APIs: `await runtime.extractAudioRange(clip, startSec, endSec)` (or synchronous `runtime.extractAudio(clip)` when no range args passed), `await runtime.extractReferenceAudioRange(startSec, endSec)`, `await runtime.extractCustomAudioRange(startSec, endSec)`, `runtime.sliceAudioBuffer(buf, startSec, endSec)`, and `runtime.setAudioBuffer(audioBuffer)`. Leave BOTH `setAudioTimeline` and `setAudioBuffer` uncalled when keeping the full uncut Reference Audio or Custom Audio as-is.",
         "- SHIMMED WEB AUDIO (`OfflineAudioContext` ONLY): `new OfflineAudioContext(channels, length, sampleRate)` (supports mono & stereo) with `createOscillator()` (sine/triangle/square/sawtooth), `createGain()`, `createBiquadFilter()`, `createBuffer()`, `createBufferSource()`, `AudioParam` ramps (`setValueAtTime`, `linearRampToValueAtTime`, `exponentialRampToValueAtTime`), and `await oac.startRendering()`. `new Audio()` and `decodeAudioData()` are NOT supported.",
         "- QUICKJS SANDBOX & CANVAS2D BOUNDARIES (CRITICAL — NOT A BROWSER): `window`, `document`, `OffscreenCanvas`, `new Image()`, `fetch()`, `requestAnimationFrame()`, `Path2D`, `createConicGradient()`, and `ctx.filter` (`blur(...)`, `brightness(...)`) DO NOT EXIST! Use `runtime.getCanvas(...)` for offscreen surfaces and `await runtime.runShader(...)` for blurs/bloom/color grading. Also `putImageData()` ignores `globalCompositeOperation`, so NEVER use `putImageData()` for `destination-in` masking. Supported Canvas2D APIs: `save/restore`, `translate/rotate/scale/transform/setTransform/resetTransform`, `fillRect/strokeRect/clearRect`, `beginPath/closePath/moveTo/lineTo/quadraticCurveTo/bezierCurveTo/rect/roundRect/arc/ellipse/fill/stroke/clip`, `createLinearGradient/createRadialGradient/addColorStop`, `lineWidth/lineCap/lineJoin/miterLimit/setLineDash/lineDashOffset`, `globalAlpha`, `globalCompositeOperation`, `shadowColor/shadowBlur/shadowOffsetX/Y`, `font/textAlign/textBaseline/measureText/fillText/strokeText`, `getImageData/putImageData`.",
         "- MOBILE PERFORMANCE & CACHE RULES: Keep `detectBoxes` scans in `init()` <= 44 frames. For multi-image collages, cache pre-cropped thumbnails into compact `runtime.getCanvas(...)` surfaces (<= 400x400) rather than re-decoding >18 full-res frames per tick. Always reuse consistent `(segW, segH)` per clip in `segmentSam` / `segmentMediaPipe` so native `MaskCacheManager` caches masks cleanly.",
         "- STATE & CANVAS CONTRACT: Draw directly onto passed 'ctx' (do NOT 'return canvas;'). Store persistent state in top-level variables. Compute all sizes and coordinates proportionally from (width, height). Time 't' is in seconds (0..duration); never multiply 't * duration'."
-    ).joinToString("\n")
+    ).join("\n")
 
     val ENGINE_SELECTION_RULES: String = listOf(
         "SEGMENTATION ENGINE SELECTION RULES (ZERO-CLICK AUTO-SELECTION ACROSS ALL MODES):",
@@ -84,4 +90,71 @@ object GeminiPrompts {
         "===CODE_RESULT===",
         "async function init(clips) { ... }"
     ).joinToString("\n")
+
+    fun buildTtsPromptDirective(
+        ttsConfig: TtsRuntimeConfig = TtsRuntimeConfig(),
+        includeTemplate: Boolean = false
+    ): String {
+        val defaultVoiceId = ttsConfig.defaultVoiceId.ifBlank { TtsCatalog.DEFAULT_VOICE_ID }
+        val defaultVoiceName = ttsConfig.defaultVoiceName.ifBlank { defaultVoiceId }
+        val defaultModel = ttsConfig.defaultModel.ifBlank { TtsCatalog.DEFAULT_TTS_MODEL }
+        val defaultStyle = ttsConfig.defaultStyle.trim()
+        val defaultLang = ttsConfig.languageCode.trim().ifBlank { "Auto-detect" }
+        val defaultEnc = ttsConfig.encoding.ifBlank { "LINEAR16" }
+        val voicesSource = ttsConfig.availableVoices.ifEmpty { TtsCatalog.defaultVoicesSorted() }
+        val customVoices = voicesSource.filter { it.type == VoiceType.CUSTOM }
+        val prebuiltVoices = voicesSource.filter { it.type == VoiceType.PREBUILT }
+        val tagsLine = TtsCatalog.EXPRESSION_TAGS.joinToString(" ") { it.tag }
+
+        val customVoiceLine = if (customVoices.isNotEmpty()) {
+            customVoices.take(20).joinToString(", ") { "${it.id} (${it.name})" }
+        } else {
+            "None synced"
+        }
+        val prebuiltVoiceLine = prebuiltVoices.take(45).joinToString(", ") { it.id }
+
+        val lines = mutableListOf(
+            "GEMINI DEDICATED TTS VOICEOVER & DIALOGUE (ON-THE-FLY, CONDITIONAL):",
+            "1. CONDITIONAL RULE: Call `await runtime.generateTts(...)` ONLY when the user requests TTS, narration, voiceover, storytelling, spoken script, character dialogue, or expressive voice audio. If the user does NOT ask for speech/TTS, do NOT call `runtime.generateTts(...)`.",
+            "2. CURRENT APP TTS DEFAULTS:",
+            "   - AI Studio TTS Key Ready: ${if (ttsConfig.available) "YES" else "NO (script still compiles, requires an AI Studio key in Settings -> 1. Keys to run TTS)"}",
+            "   - Active TTS Model: $defaultModel",
+            "   - Default Voice Character: $defaultVoiceId ($defaultVoiceName)",
+            "   - Default Emotion / Style: ${defaultStyle.ifBlank { "None (natural / prompt-driven)" }}",
+            "   - Default Language (BCP-47): $defaultLang",
+            "   - Output Encoding: $defaultEnc",
+            "3. ON-THE-FLY TIMELINE & PRECEDENCE RULES:",
+            "   - Always synthesize inside `async function init(clips)` (never inside `renderFrame`).",
+            "   - NOTHING IS HARDCODED: place TTS at ANY timestamp (`atSec`), for ANY duration (1s, 2s, 5s, mid-scene, or full video), with single or multi-speaker dialogue.",
+            "   - Voice & Emotion Priority: (a) Explicit character voice / style / expression requested by the user in prompt or chat → pass directly in `options`; (b) Otherwise omit `voice` / `style` / `language` so editoraPRO automatically uses the user's configured defaults above.",
+            "   - Mix/duck/mute freely with `ref`, `custom`, or `clips[idx]` using `await runtime.setAudioTimeline([...])` (e.g. background music `gain: 0.22`, voiceover `gain: 1.0`, `fadeInSec`/`fadeOutSec`/`speed`), or use `runtime.setAudioBuffer(vo)` for standalone TTS.",
+            "   - If narration should drive total length, inspect `vo.duration` and call `runtime.setDuration(...)` inside `init(clips)`.",
+            "   - Example (Single): `const vo = await runtime.generateTts(\"<chuckle> Look at that sunrise!\", { style: \"warm storyteller\" });`",
+            "   - Example (Multi-Speaker): `const dlg = await runtime.generateTts({ turns: [{ speaker: \"Maya\", voice: \"Kore\", style: \"gentle\", text: \"Ready?\" }, { speaker: \"Dev\", voice: \"Puck\", style: \"excited\", text: \"<laugh> Let's go!\" }] });`",
+            "   - Example (Timeline Mix): `await runtime.setAudioTimeline([{ source: 'custom', inSec: 0, atSec: 0, gain: 0.22 }, { source: vo, atSec: 1.5, gain: 1.0, fadeInSec: 0.05, fadeOutSec: 0.1 }]);`",
+            "4. AVAILABLE VOICE CHARACTERS:",
+            "   - Custom Voices: $customVoiceLine",
+            "   - Prebuilt Voices: $prebuiltVoiceLine",
+            "5. INLINE EXPRESSION & PAUSE TAGS (embed verbatim inside spoken text when emotions/pauses are requested):",
+            "   $tagsLine"
+        )
+
+        if (includeTemplate) {
+            lines.addAll(
+                listOf(
+                    "",
+                    "OPTIONAL VOICE, EMOTION & EXPRESSION TEMPLATE (users can fill or edit this before generating the script in AI Studio Web):",
+                    "- Use TTS Voiceover?: Yes / No",
+                    "- Voice Character(s): ${defaultVoiceId} (or pick any voice ID above, or list 2+ speakers for dialogue)",
+                    "- Emotion / Style / Tone: ${defaultStyle.ifBlank { "e.g., warm storyteller, excited commentator, calm documentary, whispered suspense" }}",
+                    "- Language (BCP-47): $defaultLang (e.g., en-US, en-IN, ml-IN, hi-IN, ta-IN, ja-JP)",
+                    "- Timeline Placement: e.g., start at 0.0s | only 2.0s–5.0s | match scene cuts | full video narration",
+                    "- Background Audio Handling: e.g., mute ref audio | duck custom music to gain 0.20 | mix with clip audio",
+                    "- Inline Expression Tags to Include: e.g., <chuckle>, <short pause>, <gasp>, <sigh>"
+                )
+            )
+        }
+
+        return lines.joinToString("\n")
+    }
 }
