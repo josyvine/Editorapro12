@@ -138,6 +138,11 @@ fun StudioScreen(
     onStartStandaloneTrimExport: () -> Unit = {},
     onCancelStandaloneTrimExport: () -> Unit = {},
     onSaveTrimmedClipToGallery: () -> Unit = {},
+    onToggleTtsPromptOptionsExpanded: () -> Unit = {},
+    onSelectDefaultTtsVoice: (String) -> Unit = {},
+    onUpdateDefaultTtsStyle: (String) -> Unit = {},
+    onInsertTtsExpressionTag: (String) -> Unit = {},
+    onOpenTtsSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -199,7 +204,12 @@ fun StudioScreen(
                 onOpenQrScanner = onOpenQrScanner,
                 onImportQrFromImage = onImportQrFromImage,
                 onImportQrsFromImages = onImportQrsFromImages,
-                onOpenClipTrimmer = onOpenClipTrimmer
+                onOpenClipTrimmer = onOpenClipTrimmer,
+                onToggleTtsPromptOptionsExpanded = onToggleTtsPromptOptionsExpanded,
+                onSelectDefaultTtsVoice = onSelectDefaultTtsVoice,
+                onUpdateDefaultTtsStyle = onUpdateDefaultTtsStyle,
+                onInsertTtsExpressionTag = onInsertTtsExpressionTag,
+                onOpenTtsSettings = onOpenTtsSettings
             )
             else -> Step3ExportPane(
                 state = state,
