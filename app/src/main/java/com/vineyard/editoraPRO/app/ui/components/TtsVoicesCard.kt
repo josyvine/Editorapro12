@@ -435,7 +435,8 @@ private fun TtsVoiceRowCard(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     StatusPill(
                         text = if (voice.type == VoiceType.CUSTOM) "CUSTOM" else "PREBUILT",
@@ -542,7 +543,8 @@ private fun TtsVoiceRowCard(
                 EditoraButton(
                     text = if (isDefault) "Default ✓" else "Use",
                     onClick = onUseDefault,
-                    tone = if (isDefault) EditoraButtonTone.SECONDARY else EditoraButtonTone.PRIMARY
+                    tone = if (isDefault) EditoraButtonTone.SECONDARY else EditoraButtonTone.PRIMARY,
+                    testTag = "tts_use_voice_${voice.id}"
                 )
             }
         }
@@ -938,6 +940,7 @@ fun TtsVoiceAndEmotionCard(
                         text = "Open Full Voice Library & Preview (${state.ttsVoices.size})",
                         onClick = onOpenFullVoiceLibrary,
                         tone = EditoraButtonTone.SECONDARY,
+                        testTag = "tts_open_library_btn",
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
